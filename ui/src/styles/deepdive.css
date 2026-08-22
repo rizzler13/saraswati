@@ -603,6 +603,9 @@
   margin: 20px 0;
 }
 .dd-figure {
+  display: block;
+  text-decoration: none;
+  color: inherit;
   margin: 28px 0;
   border: 1px solid var(--dd-border);
   border-radius: 8px;
@@ -816,6 +819,8 @@
 }
 .dd-figure-card {
   display: grid;
+  text-decoration: none;
+  color: inherit;
   grid-template-columns: minmax(160px, 200px) 1fr;
   gap: 24px;
   border: 1px solid var(--dd-border);

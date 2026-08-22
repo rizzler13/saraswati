@@ -28,7 +28,7 @@
   --accent-primary: #c9553a;
 
   --header-h: 52px;
-  --container: 1100px;
+  --container: 1400px;
   --sidebar-w: 200px;
   --thumb-w: 100px;
   --thumb-h: 130px;
@@ -152,34 +152,130 @@
   background: #444;
 }
 
-/* SVG Dark Mode overrides */
-[data-theme="dark"] .dd-mermaid-container svg rect,
-[data-theme="dark"] .dd-mermaid-container svg circle,
-[data-theme="dark"] .dd-mermaid-container svg polygon,
-[data-theme="dark"] .dd-mermaid-container svg path:not(.path),
-[data-theme="dark"] .dd-mermaid-container svg .label-container {
-  fill: #1c1d1f !important;
-  stroke: #444 !important;
+/* ============================================================
+   Mermaid SVG Diagram Theme System
+   ============================================================ */
+
+/* 1. Global / Common styles */
+.dd-mermaid-container svg {
+  font-family: var(--dd-font-sans), system-ui, -apple-system, sans-serif !important;
 }
 
+/* 2. Subgraph / Cluster boxes */
+.dd-mermaid-container svg .cluster rect,
+.dd-mermaid-container svg .cluster path,
+.dd-mermaid-container svg .cluster polygon {
+  fill: rgba(0, 0, 0, 0.015) !important;
+  stroke: var(--dd-border) !important;
+  stroke-width: 1.5px !important;
+  stroke-dasharray: 4 4 !important; /* Elegant dashed border for subgraphs */
+  rx: 8px !important;
+  ry: 8px !important;
+}
+
+[data-theme="dark"] .dd-mermaid-container svg .cluster rect,
+[data-theme="dark"] .dd-mermaid-container svg .cluster path,
+[data-theme="dark"] .dd-mermaid-container svg .cluster polygon {
+  fill: rgba(255, 255, 255, 0.02) !important;
+  stroke: var(--dd-border) !important;
+  stroke-width: 1.5px !important;
+  stroke-dasharray: 4 4 !important;
+}
+
+/* Subgraph / Cluster Labels */
+.dd-mermaid-container svg .cluster-label text,
+.dd-mermaid-container svg .cluster text,
+.dd-mermaid-container svg .cluster-label tspan,
+.dd-mermaid-container svg .cluster tspan {
+  fill: var(--dd-text-muted) !important;
+  color: var(--dd-text-muted) !important;
+  font-family: var(--dd-font-sans), system-ui, -apple-system, sans-serif !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.1em !important;
+}
+
+/* 3. Node shapes (Light mode default) */
+.dd-mermaid-container svg .node rect,
+.dd-mermaid-container svg .node path,
+.dd-mermaid-container svg .node polygon,
+.dd-mermaid-container svg .node circle,
+.dd-mermaid-container svg .node ellipse,
+.dd-mermaid-container svg .node .label-container {
+  fill: #ffffff !important;
+  stroke: var(--dd-border) !important;
+  stroke-width: 1.5px !important;
+  rx: 6px !important;
+  ry: 6px !important;
+}
+
+/* Node shapes (Dark mode) */
+[data-theme="dark"] .dd-mermaid-container svg .node rect,
+[data-theme="dark"] .dd-mermaid-container svg .node path,
+[data-theme="dark"] .dd-mermaid-container svg .node polygon,
+[data-theme="dark"] .dd-mermaid-container svg .node circle,
+[data-theme="dark"] .dd-mermaid-container svg .node ellipse,
+[data-theme="dark"] .dd-mermaid-container svg .node .label-container {
+  fill: #1c1d1f !important;
+  stroke: var(--dd-border) !important;
+  stroke-width: 1.5px !important;
+}
+
+/* Node labels (Light mode default) */
+.dd-mermaid-container svg .node .label,
+.dd-mermaid-container svg .nodeLabel,
+.dd-mermaid-container svg .node text,
+.dd-mermaid-container svg .node text tspan {
+  fill: var(--dd-text) !important;
+  color: var(--dd-text) !important;
+  font-family: var(--dd-font-sans), system-ui, -apple-system, sans-serif !important;
+  font-size: 13px !important;
+  font-weight: 600 !important;
+}
+
+/* Node labels (Dark mode) */
 [data-theme="dark"] .dd-mermaid-container svg .node .label,
 [data-theme="dark"] .dd-mermaid-container svg .nodeLabel,
-[data-theme="dark"] .dd-mermaid-container svg .edgeLabel {
-  color: #f3f4f6 !important;
+[data-theme="dark"] .dd-mermaid-container svg .node text,
+[data-theme="dark"] .dd-mermaid-container svg .node text tspan {
+  fill: var(--dd-text) !important;
+  color: var(--dd-text) !important;
 }
 
-[data-theme="dark"] .dd-mermaid-container svg text,
-[data-theme="dark"] .dd-mermaid-container svg text tspan {
-  fill: #f3f4f6 !important;
+/* 4. Flowchart Edge lines & arrows */
+.dd-mermaid-container svg .edgePath .path {
+  stroke: var(--dd-accent) !important;
+  stroke-width: 1.75px !important;
+  opacity: 0.85 !important;
 }
 
-[data-theme="dark"] .dd-mermaid-container svg .edgePath .path {
-  stroke: #c9553a !important;
+.dd-mermaid-container svg .marker,
+.dd-mermaid-container svg marker path {
+  fill: var(--dd-accent) !important;
+  stroke: var(--dd-accent) !important;
 }
 
-[data-theme="dark"] .dd-mermaid-container svg .marker {
-  fill: #c9553a !important;
-  stroke: #c9553a !important;
+/* Edge Labels (Light mode default) */
+.dd-mermaid-container svg .edgeLabel rect {
+  fill: var(--dd-mermaid-bg) !important;
+  rx: 4px !important;
+  ry: 4px !important;
+  opacity: 0.9 !important;
+}
+
+.dd-mermaid-container svg .edgeLabel text,
+.dd-mermaid-container svg .edgeLabel span {
+  fill: var(--dd-text-muted) !important;
+  color: var(--dd-text-muted) !important;
+  font-family: var(--dd-font-sans), system-ui, sans-serif !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+}
+
+/* Edge Labels (Dark mode) */
+[data-theme="dark"] .dd-mermaid-container svg .edgeLabel rect {
+  fill: var(--dd-mermaid-bg) !important;
 }
 
 .theme-toggle-btn {
