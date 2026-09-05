@@ -128,6 +128,214 @@ function sanitizeMermaidBase(raw: string): string {
 }
 
 /**
+ * Scanner that parses a line character-by-character to quote unquoted node labels
+ * containing parentheses, question marks, slashes, or other special characters
+ * without interfering with arrows, IDs, or edge labels.
+ */
+function fixLineWithScanner(line: string): string {
+  let l = line
+  const trimmed = l.trim()
+  if (!trimmed || trimmed.startsWith('%%') || trimmed.startsWith('#')) return l
+  // Do not modify directive lines, styles, classDefs, click events, etc.
+  if (/^\s*(style|classDef|class|click|linkStyle|accTitle|accDescr)\b/i.test(trimmed)) {
+    return l
+  }
+
+  // Normalize loose arrows: " -- label --> " to " -->|label| "
+  l = l.replace(/\s+--\s+(.*?)\s+-->\s+/g, (_m, lbl) => ` -->|${lbl.replace(/\|/g, '/').replace(/"/g, "'").trim()}| `)
+  l = l.replace(/\s+--\s+(.*?)\s+---\s+/g, (_m, lbl) => ` ---|${lbl.replace(/\|/g, '/').replace(/"/g, "'").trim()}| `)
+  l = l.replace(/\s+-\.\s+(.*?)\s+\.-\s+/g, (_m, lbl) => ` -.->|${lbl.replace(/\|/g, '/').replace(/"/g, "'").trim()}| `)
+
+  // Normalize spacing in pipe edge labels: "--> |text|" to "-->|text|"
+  l = l.replace(/(--+>|-\.+>|==+>|---)\s*\|/g, '$1|')
+
+  // Subgraph with bracket title: subgraph ID[Title] -> subgraph ID["Title"]
+  l = l.replace(/^(\s*subgraph\s+[\w-]+)\s*\[\s*(.*?)\s*\]/i, (_m, pre, lbl) => {
+    let s = lbl.trim()
+    if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) s = s.slice(1, -1)
+    return `${pre}["${s.replace(/"/g, "'")}"]`
+  })
+
+  // Subgraph with space title and no brackets: subgraph Title with spaces -> subgraph "Title with spaces"
+  l = l.replace(/^(\s*subgraph)\s+([a-zA-Z0-9_-]+\s+[a-zA-Z0-9_\s-]+)$/i, (_m, pre, title) => {
+    const t = title.trim()
+    if (!t.startsWith('"') && !t.includes('[') && !t.includes('"')) {
+      return `${pre} "${t}"`
+    }
+    return l
+  })
+
+  let result = ''
+  let i = 0
+
+  while (i < l.length) {
+    // Skip over pipe edge labels: -->|label| or -.->|label| or ==>|label|
+    if (l.startsWith('-->|', i) || l.startsWith('-.->|', i) || l.startsWith('==>|', i) || l.startsWith('---|', i)) {
+      const closePipe = l.indexOf('|', i + 4)
+      if (closePipe !== -1) {
+        result += l.substring(i, closePipe + 1)
+        i = closePipe + 1
+        continue
+      }
+    }
+
+    const remaining = l.substring(i)
+    // Check for node identifier at current position: [a-zA-Z0-9_-]+
+    const idMatch = remaining.match(/^([a-zA-Z0-9_-]+)/)
+
+    if (idMatch) {
+      const id = idMatch[1]
+      const afterId = i + id.length
+
+      // 1. Stadium: ([ ... ])
+      if (l.startsWith('([', afterId)) {
+        const closeIdx = l.indexOf('])', afterId + 2)
+        if (closeIdx !== -1) {
+          let inner = l.substring(afterId + 2, closeIdx).trim()
+          if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+            inner = inner.slice(1, -1)
+          }
+          result += `${id}(["${inner.replace(/"/g, "'")}"])`
+          i = closeIdx + 2
+          continue
+        }
+      }
+
+      // 2. Subroutine: [[ ... ]]
+      if (l.startsWith('[[', afterId)) {
+        const closeIdx = l.indexOf(']]', afterId + 2)
+        if (closeIdx !== -1) {
+          let inner = l.substring(afterId + 2, closeIdx).trim()
+          if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+            inner = inner.slice(1, -1)
+          }
+          result += `${id}[["${inner.replace(/"/g, "'")}"]]`
+          i = closeIdx + 2
+          continue
+        }
+      }
+
+      // 3. Cylinder: [( ... )]
+      if (l.startsWith('[(', afterId)) {
+        const closeIdx = l.indexOf(')]', afterId + 2)
+        if (closeIdx !== -1) {
+          let inner = l.substring(afterId + 2, closeIdx).trim()
+          if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+            inner = inner.slice(1, -1)
+          }
+          result += `${id}[("${inner.replace(/"/g, "'")}")]`
+          i = closeIdx + 2
+          continue
+        }
+      }
+
+      // 4. Circle: (( ... ))
+      if (l.startsWith('((', afterId)) {
+        const closeIdx = l.indexOf('))', afterId + 2)
+        if (closeIdx !== -1) {
+          let inner = l.substring(afterId + 2, closeIdx).trim()
+          if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+            inner = inner.slice(1, -1)
+          }
+          result += `${id}(("${inner.replace(/"/g, "'")}"))`
+          i = closeIdx + 2
+          continue
+        }
+      }
+
+      // 5. Hexagon: {{ ... }}
+      if (l.startsWith('{{', afterId)) {
+        const closeIdx = l.indexOf('}}', afterId + 2)
+        if (closeIdx !== -1) {
+          let inner = l.substring(afterId + 2, closeIdx).trim()
+          if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+            inner = inner.slice(1, -1)
+          }
+          result += `${id}{{"${inner.replace(/"/g, "'")}}`
+          i = closeIdx + 2
+          continue
+        }
+      }
+
+      // 6. Parallelogram: [/ ... /]
+      if (l.startsWith('[/', afterId)) {
+        const closeIdx = l.indexOf('/]', afterId + 2)
+        if (closeIdx !== -1) {
+          let inner = l.substring(afterId + 2, closeIdx).trim()
+          if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+            inner = inner.slice(1, -1)
+          }
+          result += `${id}[/"${inner.replace(/"/g, "'")}"/]`
+          i = closeIdx + 2
+          continue
+        }
+      }
+
+      // 7. Parallelogram alt: [\ ... \]
+      if (l.startsWith('[\\', afterId)) {
+        const closeIdx = l.indexOf('\\]', afterId + 2)
+        if (closeIdx !== -1) {
+          let inner = l.substring(afterId + 2, closeIdx).trim()
+          if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+            inner = inner.slice(1, -1)
+          }
+          result += `${id}[\\"${inner.replace(/"/g, "'")}"\\]`
+          i = closeIdx + 2
+          continue
+        }
+      }
+
+      // 8. Rectangle: [ ... ]
+      if (l[afterId] === '[') {
+        const closeIdx = l.indexOf(']', afterId + 1)
+        if (closeIdx !== -1) {
+          let inner = l.substring(afterId + 1, closeIdx).trim()
+          if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+            inner = inner.slice(1, -1)
+          }
+          result += `${id}["${inner.replace(/"/g, "'")}"]`
+          i = closeIdx + 1
+          continue
+        }
+      }
+
+      // 9. Rhombus / Decision: { ... }
+      if (l[afterId] === '{') {
+        const closeIdx = l.indexOf('}', afterId + 1)
+        if (closeIdx !== -1) {
+          let inner = l.substring(afterId + 1, closeIdx).trim()
+          if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+            inner = inner.slice(1, -1)
+          }
+          result += `${id}{"${inner.replace(/"/g, "'")}"}`
+          i = closeIdx + 1
+          continue
+        }
+      }
+
+      // 10. Rounded: ( ... )
+      if (l[afterId] === '(') {
+        const closeIdx = l.indexOf(')', afterId + 1)
+        if (closeIdx !== -1) {
+          let inner = l.substring(afterId + 1, closeIdx).trim()
+          if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+            inner = inner.slice(1, -1)
+          }
+          result += `${id}("${inner.replace(/"/g, "'")}")`
+          i = closeIdx + 1
+          continue
+        }
+      }
+    }
+
+    result += l[i]
+    i++
+  }
+
+  return result
+}
+
+/**
  * Stage 2: Structural repair for common LLM syntax deviations.
  */
 function repairMermaidSyntax(code: string): string {
@@ -156,8 +364,8 @@ function repairMermaidSyntax(code: string): string {
   c = c.replace(/(-\.-\s*>\s*\|[^|]+\|)\s*>/g, '$1')
   c = c.replace(/(==\s*>\s*\|[^|]+\|)\s*>/g, '$1')
 
-  // Convert "-- label -->" to "-->|label|"
-  c = c.replace(/\s+--\s+(.*?)\s+-->\s+/g, (_m, lbl) => ` -->|${lbl.replace(/\|/g, '/').replace(/"/g, "'").trim()}| `)
+  // Fix unquoted node labels with parentheses and special characters across all lines
+  c = c.split('\n').map(fixLineWithScanner).join('\n')
 
   return c
 }
@@ -247,20 +455,21 @@ export function MermaidRenderer({ code, title }: MermaidProps) {
             if (el.parentNode === document.body) el.remove()
           })
 
-          // Step 1: Try rendering base sanitized code directly (cleanest, handles 95% of valid diagrams)
-          try {
-            return await renderWithTimeout(id, baseCode, 3500)
-          } catch (e1: any) {
-            console.warn('Direct Mermaid render failed, trying syntax repair:', e1?.message)
-          }
-
-          // Step 2: Try with repaired headers, arrows, and LaTeX characters
+          // Step 1: Try with repaired syntax (auto-quotes node labels, normalizes arrows & subgraphs)
           const repaired = repairMermaidSyntax(baseCode)
-          const repId = `rep_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`
+          const repId = `m_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`
           try {
             return await renderWithTimeout(repId, repaired, 3500)
+          } catch (e1: any) {
+            console.warn('Repaired Mermaid render failed, trying direct base code:', e1?.message)
+          }
+
+          // Step 2: Try base sanitized code directly
+          const baseId = `base_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`
+          try {
+            return await renderWithTimeout(baseId, baseCode, 3500)
           } catch (e2: any) {
-            console.warn('Repaired Mermaid render failed, trying simplified syntax:', e2?.message)
+            console.warn('Direct base Mermaid render failed, trying simplified syntax:', e2?.message)
           }
 
           // Step 3: Try simplified structure (strip subgraphs and styles)
