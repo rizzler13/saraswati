@@ -280,88 +280,90 @@ async def summarize_chunks(
     cache: "ChunkCache",
     config=None,
 ) -> list[str]:
-    """Summarize each chunk independently, using cache where available.
+    """Summarize each chunk concurrently, using cache where available.
 
     Uses a cheap/fast model (llama-3.1-8b-instant on Cerebras or Groq)
-    to keep each call small (~3-4K tokens).
+    gated by a concurrency semaphore of 4 to avoid hitting API rate limits.
     """
+    import asyncio
     from .llm import complete
 
     # Pick the cheapest/fastest models for chunk summarization
     primary, fallback, emergency = _pick_cheap_models()
     logger.info(
-        f"Summarizing {len(chunks)} chunks for '{paper_title}' "
+        f"Summarizing {len(chunks)} chunks concurrently for '{paper_title}' "
         f"using chain: {primary} → {fallback} → {emergency}"
     )
 
-    summaries = []
-    for i, chunk in enumerate(chunks):
+    semaphore = asyncio.Semaphore(3)
+
+    async def summarize_one(i: int, chunk: str) -> str:
         chunk_hash = _content_hash(chunk)
 
         # Check cache first
         cached = cache.get_chunk_summary(chunk_hash)
         if cached:
             logger.debug(f"Chunk {i+1}/{len(chunks)}: cache hit ({chunk_hash})")
-            summaries.append(cached)
-            continue
+            return cached
 
-        # Summarize with LLM
-        try:
-            messages = [
-                {"role": "system", "content": _CHUNK_SUMMARY_SYSTEM},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Paper: {paper_title}\n\n"
-                        f"Section {i+1} of {len(chunks)}:\n\n"
-                        f"{chunk[:12000]}"  # Safety cap per chunk
-                    ),
-                },
-            ]
-            summary = await complete(
-                model=primary,
-                fallback=fallback,
-                emergency=emergency,
-                messages=messages,
-                max_tokens=1024,
-                temperature=0.1,
-            )
-            summaries.append(summary)
-            cache.put_chunk_summary(chunk_hash, summary)
-            logger.info(f"Chunk {i+1}/{len(chunks)}: summarized ({len(summary)} chars)")
-        except Exception as e:
-            logger.warning(f"Chunk {i+1} summarization failed: {e}")
-            # Fallback: use first 2000 chars of the raw chunk
-            fallback_text = chunk[:2000] + "..." if len(chunk) > 2000 else chunk
-            summaries.append(fallback_text)
+        # Summarize with LLM (gated by semaphore to prevent rate-limit blocks)
+        async with semaphore:
+            try:
+                # Add stagger delay to stay well under API rate limits
+                await asyncio.sleep(i * 0.4)
+                messages = [
+                    {"role": "system", "content": _CHUNK_SUMMARY_SYSTEM},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Paper: {paper_title}\n\n"
+                            f"Section {i+1} of {len(chunks)}:\n\n"
+                            f"{chunk[:12000]}"  # Safety cap per chunk
+                        ),
+                    },
+                ]
+                summary = await complete(
+                    model=primary,
+                    fallback=fallback,
+                    emergency=emergency,
+                    messages=messages,
+                    max_tokens=1024,
+                    temperature=0.1,
+                )
+                cache.put_chunk_summary(chunk_hash, summary)
+                logger.info(f"Chunk {i+1}/{len(chunks)}: summarized ({len(summary)} chars)")
+                return summary
+            except Exception as e:
+                logger.warning(f"Chunk {i+1} summarization failed: {e}")
+                # Fallback: use first 2000 chars of the raw chunk
+                return chunk[:2000] + "..." if len(chunk) > 2000 else chunk
 
-    return summaries
+    # Execute all chunk summaries in parallel
+    summaries = await asyncio.gather(
+        *(summarize_one(i, chunk) for i, chunk in enumerate(chunks))
+    )
+
+    return list(summaries)
 
 
 def _pick_cheap_models() -> tuple[str, Optional[str], Optional[str]]:
-    """Pick cheap models (primary, fallback, emergency) for chunk summarization.
-
-    Prefer Cerebras (blazing fast & doesn't touch Groq TPM limits),
-    falling back to Groq Llama 3.1 8B, then OpenRouter Llama 3.1 8B.
-    """
-    has_cerebras = bool(os.getenv("CEREBRAS_API_KEY"))
+    """Pick cheap models (primary, fallback, emergency) for chunk summarization."""
     has_groq = bool(os.getenv("GROQ_API_KEY"))
     has_or = bool(os.getenv("OPENROUTER_API_KEY"))
 
     options = []
-    if has_cerebras:
-        options.append("cerebras/llama3.1-8b")
     if has_groq:
-        options.append("groq/llama-3.1-8b-instant")
+        options.append("groq/qwen/qwen3.6-27b")
+        options.append("groq/openai/gpt-oss-20b")
     if has_or:
-        options.append("openrouter/meta-llama/llama-3.1-8b-instruct")
+        options.append("openrouter/openrouter/free")
 
     if not options:
-        return "groq/llama-3.1-8b-instant", None, None
+        return "groq/qwen/qwen3.6-27b", "groq/openai/gpt-oss-20b", "openrouter/openrouter/free"
 
     primary = options[0]
-    fallback = options[1] if len(options) > 1 else "groq/llama-3.1-8b-instant"
-    emergency = options[2] if len(options) > 2 else "groq/llama-3.1-8b-instant"
+    fallback = options[1] if len(options) > 1 else "groq/openai/gpt-oss-20b"
+    emergency = options[2] if len(options) > 2 else "openrouter/openrouter/free"
     return primary, fallback, emergency
 
 

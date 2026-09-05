@@ -4,7 +4,7 @@
  * Renders a structured deep-dive JSON into an elegant scrollable article
  * with chapters, equations, diagrams, benchmarks, and visualizations.
  */
-import { useState } from 'react'
+import React, { useState } from 'react'
 import { KaTeXRenderer, MixedMathRenderer } from './viz/KaTeXRenderer'
 import { MermaidRenderer } from './viz/MermaidRenderer'
 import '../styles/deepdive.css'
@@ -54,12 +54,31 @@ interface DeepDiveProps {
 function BlockRenderer({ block }: { block: ContentBlock }) {
   try {
     switch (block.type) {
-      case 'prose':
+      case 'prose': {
+        const text = block.text || ''
+        if (text.includes('```mermaid')) {
+          const parts: React.ReactNode[] = []
+          const regex = /```mermaid\s*([\s\S]*?)```/g
+          let lastIdx = 0
+          let m: RegExpExecArray | null
+          while ((m = regex.exec(text)) !== null) {
+            if (m.index > lastIdx) {
+              parts.push(<MixedMathRenderer key={`p-${lastIdx}`} text={text.slice(lastIdx, m.index)} />)
+            }
+            parts.push(<MermaidRenderer key={`m-${m.index}`} code={m[1]} />)
+            lastIdx = m.index + m[0].length
+          }
+          if (lastIdx < text.length) {
+            parts.push(<MixedMathRenderer key={`p-${lastIdx}`} text={text.slice(lastIdx)} />)
+          }
+          return <div className="dd-prose">{parts}</div>
+        }
         return (
           <div className="dd-prose">
-            <MixedMathRenderer text={block.text || ''} />
+            <MixedMathRenderer text={text} />
           </div>
         )
+      }
 
       case 'pullquote':
         return (
@@ -196,6 +215,24 @@ function BlockRenderer({ block }: { block: ContentBlock }) {
       default:
         // Unknown block type — render as prose
         if (block.text) {
+          const text = block.text
+          if (text.includes('```mermaid')) {
+            const parts: React.ReactNode[] = []
+            const regex = /```mermaid\s*([\s\S]*?)```/g
+            let lastIdx = 0
+            let m: RegExpExecArray | null
+            while ((m = regex.exec(text)) !== null) {
+              if (m.index > lastIdx) {
+                parts.push(<MixedMathRenderer key={`p-${lastIdx}`} text={text.slice(lastIdx, m.index)} />)
+              }
+              parts.push(<MermaidRenderer key={`m-${m.index}`} code={m[1]} />)
+              lastIdx = m.index + m[0].length
+            }
+            if (lastIdx < text.length) {
+              parts.push(<MixedMathRenderer key={`p-${lastIdx}`} text={text.slice(lastIdx)} />)
+            }
+            return <div className="dd-prose">{parts}</div>
+          }
           return <div className="dd-prose"><MixedMathRenderer text={block.text} /></div>
         }
         return null
@@ -398,10 +435,12 @@ export function DeepDive({ data, onBack, onRegenerate }: DeepDiveProps) {
             {data.figures.some(fig => fig.explanation) ? (
               <div className="dd-figures-layout">
                 {data.figures.map((fig, i) => (
-                  <div
+                  <a
                     key={i}
                     className="dd-figure-card"
-                    onClick={() => window.open(`https://arxiv.org/pdf/${data.paper_id}#page=${fig.page}`, '_blank')}
+                    href={`https://arxiv.org/pdf/${data.paper_id}#page=${fig.page}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     title={`Click to view Page ${fig.page} in the PDF`}
                   >
                     <div className="dd-figure-image-wrap">
@@ -416,26 +455,28 @@ export function DeepDive({ data, onBack, onRegenerate }: DeepDiveProps) {
                         </p>
                       )}
                     </div>
-                  </div>
+                  </a>
                 ))}
               </div>
             ) : (
               <div className="dd-figures-grid">
                 {data.figures.map((fig, i) => (
-                  <figure
+                  <a
                     key={i}
                     className="dd-figure"
-                    onClick={() => window.open(`https://arxiv.org/pdf/${data.paper_id}#page=${fig.page}`, '_blank')}
+                    href={`https://arxiv.org/pdf/${data.paper_id}#page=${fig.page}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     title={`Click to view Page ${fig.page} in the PDF`}
                   >
                     <div className="dd-figure-image-wrap">
                       {fig?.data && <img src={fig.data} alt={`Figure ${i + 1} from page ${fig.page}`} className="dd-figure-img" />}
                       <div className="dd-figure-page-tag">Page {fig?.page}</div>
                     </div>
-                    <figcaption className="dd-figure-caption">
+                    <div className="dd-figure-caption">
                       {cleanFigureTitle(fig?.title) || `Visual (Page ${fig.page})`}
-                    </figcaption>
-                  </figure>
+                    </div>
+                  </a>
                 ))}
               </div>
             )}

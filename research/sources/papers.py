@@ -122,6 +122,9 @@ HF_DAILY_API = "https://huggingface.co/api/daily_papers"
 _cache: dict[str, tuple[float, list[Paper]]] = {}
 _CACHE_TTL = 900  # 15 minutes
 
+# GitHub rate limit tracker
+_github_rate_limited_until: float = 0.0
+
 
 def _get_cached(key: str) -> Optional[list[Paper]]:
     if key in _cache:
@@ -240,35 +243,34 @@ async def crawl_huggingface_historical(
     client: httpx.AsyncClient,
     days_back: int = 30,
 ) -> list[Paper]:
-    """Crawl HuggingFace daily papers for the last N days to build historical database."""
+    """Crawl HuggingFace daily papers concurrently for the last N days."""
     import datetime
     all_papers = []
-
     today = datetime.date.today()
-    for i in range(days_back):
-        date_str = (today - datetime.timedelta(days=i)).isoformat()
-        url = f"{HF_DAILY_API}?date={date_str}"
-        logger.info(f"Crawling HF daily papers for date: {date_str}...")
+    dates = [(today - datetime.timedelta(days=i)).isoformat() for i in range(days_back)]
 
-        try:
-            resp = await client.get(url, timeout=15.0)
-            if resp.status_code == 200:
-                papers = _parse_hf_response_data(resp.json())
-                for p in papers:
-                    p.date = date_str
-                all_papers.extend(papers)
-                logger.info(f"Fetched {len(papers)} papers for HF {date_str}")
-            elif resp.status_code == 429:
-                logger.warning("HF rate limited during historical crawl, sleeping 10s...")
-                await asyncio.sleep(10.0)
-            else:
-                logger.debug(f"HF daily papers returned {resp.status_code} for {date_str}")
-        except Exception as e:
-            logger.warning(f"Failed to crawl HF papers for {date_str}: {e}")
+    semaphore = asyncio.Semaphore(10)
 
-        # Throttling to respect HF API limits
-        await asyncio.sleep(2.0)
+    async def fetch_one_day(date_str: str) -> list[Paper]:
+        async with semaphore:
+            url = f"{HF_DAILY_API}?date={date_str}"
+            try:
+                resp = await client.get(url, timeout=10.0)
+                if resp.status_code == 200:
+                    papers = _parse_hf_response_data(resp.json())
+                    for p in papers:
+                        p.date = date_str
+                    return papers
+            except Exception as e:
+                logger.debug(f"Failed to fetch HF papers for {date_str}: {e}")
+            return []
 
+    results = await asyncio.gather(*(fetch_one_day(d) for d in dates), return_exceptions=True)
+    for res in results:
+        if isinstance(res, list):
+            all_papers.extend(res)
+
+    logger.info(f"Crawled {len(all_papers)} historical HF papers across {days_back} days concurrently.")
     return all_papers
 
 
@@ -324,20 +326,33 @@ def extract_github_url(text: str) -> Optional[str]:
         return f"https://github.com/{owner}/{repo}"
     return None
 
-async def fetch_github_repo_details(client: httpx.AsyncClient, code_url: str) -> dict:
-    """Fetch star count, forks and velocity from GitHub API for a repo URL."""
-    if not code_url:
+def extract_github_owner_repo(repo_url: str) -> tuple[str, str]:
+    """Extract (owner, repo) from a GitHub URL."""
+    if not repo_url:
+        return ("", "")
+    match = GITHUB_REGEX.search(repo_url)
+    if match:
+        owner = match.group(1).rstrip('.,;)')
+        repo = match.group(2).rstrip('.,;)')
+        if repo.endswith('.git'):
+            repo = repo[:-4]
+        return (owner, repo)
+    return ("", "")
+
+
+async def fetch_github_repo_details(
+    client: httpx.AsyncClient,
+    repo_url: str,
+) -> dict:
+    """Fetch GitHub repo stars, forks, and velocity from GitHub REST API."""
+    global _github_rate_limited_until
+    if time.time() < _github_rate_limited_until:
         return {}
-    
-    match = GITHUB_REGEX.search(code_url)
-    if not match:
+
+    owner, repo = extract_github_owner_repo(repo_url)
+    if not owner or not repo:
         return {}
-        
-    owner = match.group(1).rstrip('.,;)')
-    repo = match.group(2).rstrip('.,;)')
-    if repo.endswith('.git'):
-        repo = repo[:-4]
-        
+
     api_url = f"https://api.github.com/repos/{owner}/{repo}"
     headers = {
         "User-Agent": "Saraswati-Research-Engine/1.0"
@@ -349,7 +364,7 @@ async def fetch_github_repo_details(client: httpx.AsyncClient, code_url: str) ->
         headers["Authorization"] = f"token {token}"
         
     try:
-        resp = await client.get(api_url, headers=headers, timeout=5.0)
+        resp = await client.get(api_url, headers=headers, timeout=2.0)
         if resp.status_code == 200:
             data = resp.json()
             stars = data.get("stargazers_count", 0)
@@ -359,8 +374,9 @@ async def fetch_github_repo_details(client: httpx.AsyncClient, code_url: str) ->
                 "github_forks": forks,
                 "github_velocity": float(stars) * 0.05
             }
-        elif resp.status_code == 403 or resp.status_code == 429:
-            logger.warning(f"GitHub API rate limit hit for {owner}/{repo}")
+        elif resp.status_code in (403, 429):
+            logger.warning(f"GitHub API rate limit hit for {owner}/{repo}. Disabling GitHub API calls for 10m.")
+            _github_rate_limited_until = time.time() + 600.0
         else:
             logger.debug(f"GitHub API returned {resp.status_code} for {owner}/{repo}")
     except Exception as e:
@@ -729,23 +745,21 @@ async def _refresh_papers_now(client: httpx.AsyncClient) -> list[Paper]:
         hf_count = row[0] if row else 0
         conn.close()
 
-        if hf_count < 100:
-            logger.info(f"HuggingFace papers count in DB ({hf_count}) is low. Backfilling 90 days...")
-            hf_historical = await crawl_huggingface_historical(client, days_back=90)
+        if hf_count < 50:
+            logger.info(f"HuggingFace papers count in DB ({hf_count}) is low. Backfilling 7 days...")
+            hf_historical = await crawl_huggingface_historical(client, days_back=7)
             hf_papers.extend(hf_historical)
     except Exception as e:
         logger.error(f"Failed checking/backfilling HF historical papers: {e}")
 
-    # 2. Crawl arXiv categories (cs.AI, cs.LG, cs.CL, cs.CV, cs.MA)
+    # 2. Crawl arXiv categories (cs.AI, cs.LG, cs.CL, cs.CV, cs.MA) concurrently
     categories_to_crawl = ["cs.AI", "cs.LG", "cs.CL", "cs.CV", "cs.MA"]
+    cat_tasks = [crawl_arxiv_category(client, cat, max_to_fetch=50, batch_size=50) for cat in categories_to_crawl]
+    cat_results = await asyncio.gather(*cat_tasks, return_exceptions=True)
     arxiv_papers = []
-
-    for cat in categories_to_crawl:
-        try:
-            cat_papers = await crawl_arxiv_category(client, cat, max_to_fetch=300, batch_size=100)
-            arxiv_papers.extend(cat_papers)
-        except Exception as e:
-            logger.error(f"Failed crawling category {cat}: {e}")
+    for res in cat_results:
+        if isinstance(res, list):
+            arxiv_papers.extend(res)
 
     # 3. Fetch field top papers
     field_papers = await fetch_field_top_papers(client)
@@ -777,42 +791,48 @@ async def _refresh_papers_now(client: httpx.AsyncClient) -> list[Paper]:
         else:
             all_papers_dict[p.id] = p
 
-    # Now fetch GitHub stats for papers with a code_url
-    papers_with_code = [p for p in all_papers_dict.values() if p.code_url]
-
-    # Query existing github stats from SQLite DB
-    known_github_stats = {}
+    # Now fetch GitHub stats for papers with a code_url (best-effort, never crash refresh)
     try:
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT code_url, github_stars, github_forks, github_velocity FROM papers WHERE code_url IS NOT NULL")
-        for row in cursor.fetchall():
-            known_github_stats[row["code_url"]] = {
-                "github_stars": row["github_stars"],
-                "github_forks": row["github_forks"],
-                "github_velocity": row["github_velocity"]
-            }
-        conn.close()
+        papers_with_code = [p for p in all_papers_dict.values() if p.code_url]
+
+        # Query existing github stats from SQLite DB
+        known_github_stats = {}
+        try:
+            conn = get_connection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT code_url, github_stars, github_forks, github_velocity FROM papers WHERE code_url IS NOT NULL")
+            for row in cursor.fetchall():
+                c_url = row[0]
+                if not c_url:
+                    continue
+                known_github_stats[c_url] = {
+                    "github_stars": row[1] or 0,
+                    "github_forks": row[2] or 0,
+                    "github_velocity": row[3] or 0.0
+                }
+            conn.close()
+        except Exception as e:
+            logger.warning(f"Failed to query existing github stats: {e}")
+
+        github_queries_count = 0
+        max_github_queries = 20  # Avoid hitting API limits
+
+        for p in papers_with_code:
+            if p.code_url in known_github_stats and known_github_stats[p.code_url]["github_stars"] > 0:
+                stats = known_github_stats[p.code_url]
+                p.github_stars = stats["github_stars"]
+                p.github_forks = stats["github_forks"]
+                p.github_velocity = stats["github_velocity"]
+            elif github_queries_count < max_github_queries:
+                stats = await fetch_github_repo_details(client, p.code_url)
+                if stats:
+                    p.github_stars = stats.get("github_stars", 0)
+                    p.github_forks = stats.get("github_forks", 0)
+                    p.github_velocity = stats.get("github_velocity", 0.0)
+                    github_queries_count += 1
+                    await asyncio.sleep(0.5)
     except Exception as e:
-        logger.warning(f"Failed to query existing github stats: {e}")
-
-    github_queries_count = 0
-    max_github_queries = 20  # Avoid hitting API limits
-
-    for p in papers_with_code:
-        if p.code_url in known_github_stats and known_github_stats[p.code_url]["github_stars"] > 0:
-            stats = known_github_stats[p.code_url]
-            p.github_stars = stats["github_stars"]
-            p.github_forks = stats["github_forks"]
-            p.github_velocity = stats["github_velocity"]
-        elif github_queries_count < max_github_queries:
-            stats = await fetch_github_repo_details(client, p.code_url)
-            if stats:
-                p.github_stars = stats.get("github_stars", 0)
-                p.github_forks = stats.get("github_forks", 0)
-                p.github_velocity = stats.get("github_velocity", 0.0)
-                github_queries_count += 1
-                await asyncio.sleep(0.5)
+        logger.warning(f"GitHub stats enrichment failed (non-fatal, papers will still be saved): {e}")
 
     # Recalculate scores using formula: Score = (HF Upvotes * 10) + (GitHub Stars * 0.5) + Velocity
     for p in all_papers_dict.values():

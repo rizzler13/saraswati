@@ -42,17 +42,112 @@ interface MermaidProps {
   title?: string
 }
 
+const EMOJI_REGEX = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F1E6}-\u{1F1FF}\u{1F600}-\u{1F64F}\u{1F680}-\u{1F6FF}\u{1F900}-\u{1F9FF}\u{1FA70}-\u{1FAFF}\u{200D}\u{FE0F}\u{FE0E}]/gu
+
+function stripEmojis(text: string): string {
+  return text.replace(EMOJI_REGEX, '').replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * Converts indentation-based Mermaid mindmaps into robust flowchart TD trees.
+ * Mindmaps in Mermaid 11 often crash on node IDs, quotes, and non-standard syntax.
+ * Converting to flowchart TD preserves the exact hierarchy while ensuring 100% render reliability.
+ */
+function convertMindmapToFlowchart(mindmapCode: string): string {
+  const lines = mindmapCode.split('\n')
+  const result: string[] = ['flowchart TD']
+  const stack: { indent: number; id: string }[] = []
+  let nodeCount = 0
+
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed || /^mindmap\b/i.test(trimmed) || trimmed.startsWith('%%')) continue
+
+    const indent = line.search(/\S/)
+    let label = trimmed
+    let shapeOpen = '['
+    let shapeClose = ']'
+
+    if (label.includes('((') && label.includes('))')) {
+      shapeOpen = '(('
+      shapeClose = '))'
+      label = label.replace(/^[a-zA-Z0-9_-]+\(\(/, '').replace(/\)\)$/, '')
+    } else if (label.includes('[') && label.includes(']')) {
+      label = label.replace(/^[a-zA-Z0-9_-]+\[/, '').replace(/\]$/, '')
+    } else if (label.includes('(') && label.includes(')')) {
+      shapeOpen = '('
+      shapeClose = ')'
+      label = label.replace(/^[a-zA-Z0-9_-]+\(/, '').replace(/\)$/, '')
+    } else if (label.includes('{') && label.includes('}')) {
+      shapeOpen = '{'
+      shapeClose = '}'
+      label = label.replace(/^[a-zA-Z0-9_-]+\{/, '').replace(/\}$/, '')
+    }
+
+    // Strip emojis and clean quotes
+    label = stripEmojis(label).replace(/"/g, '#quot;').trim()
+    if (!label) label = 'Node'
+
+    nodeCount++
+    const nodeId = `mm_${nodeCount}`
+
+    // Find parent from stack based on indentation
+    while (stack.length > 0 && stack[stack.length - 1].indent >= indent) {
+      stack.pop()
+    }
+
+    result.push(`  ${nodeId}${shapeOpen}"${label}"${shapeClose}`)
+
+    if (stack.length > 0) {
+      const parent = stack[stack.length - 1]
+      result.push(`  ${parent.id} --> ${nodeId}`)
+    }
+
+    stack.push({ indent, id: nodeId })
+  }
+
+  return result.join('\n')
+}
+
 function correctMermaidSyntax(rawCode: string): string {
   let c = rawCode.trim()
-  
+
   // Remove markdown wrapper if present
   if (c.startsWith('```mermaid')) {
-    c = c.substring(10)
+    c = c.slice(10)
+  } else if (c.startsWith('```')) {
+    c = c.slice(3)
   }
   if (c.endsWith('```')) {
-    c = c.substring(0, c.length - 3)
+    c = c.slice(0, -3)
   }
   c = c.trim()
+
+  // Strip all emojis from diagram code (maintains academic seriousness and prevents font/parser errors)
+  c = c.replace(EMOJI_REGEX, '')
+
+  // If diagram is a mindmap, convert to a robust flowchart TD tree
+  if (/^mindmap\b/i.test(c)) {
+    return convertMindmapToFlowchart(c)
+  }
+
+  // 1. Strip trailing / inline comments on lines: "H --> A  %% loop" -> "H --> A"
+  c = c.split('\n').map(line => {
+    const trimmed = line.trim()
+    if (trimmed.startsWith('%%')) return line
+    return line.replace(/\s+%%.*$/, '')
+  }).join('\n')
+
+  // 2. Normalize diagram header if missing direction
+  const firstLine = c.split('\n')[0].trim()
+  if (/^flowchart\s*$/i.test(firstLine)) {
+    c = c.replace(/^flowchart\s*$/i, 'flowchart TD')
+  } else if (/^graph\s*$/i.test(firstLine)) {
+    c = c.replace(/^graph\s*$/i, 'graph TD')
+  }
+
+  // Reserved keywords that shouldn't be lone node IDs
+  const reservedKeywords = new Set(['end', 'subgraph', 'graph', 'flowchart', 'classDef', 'class', 'click', 'style', 'direction'])
 
   // Detect all subgraph IDs to avoid naming collisions with nodes
   const subgraphIds = new Set<string>()
@@ -63,21 +158,6 @@ function correctMermaidSyntax(rawCode: string): string {
       subgraphIds.add(match[1])
     }
   })
-
-  // If any line does not define a subgraph, rename node IDs that collide with subgraph IDs
-  if (subgraphIds.size > 0) {
-    c = c.split('\n').map(line => {
-      if (/^\s*subgraph\b/i.test(line)) {
-        return line
-      }
-      let updatedLine = line
-      subgraphIds.forEach(id => {
-        const regex = new RegExp(`\\b${id}\\b`, 'g')
-        updatedLine = updatedLine.replace(regex, `${id}_node`)
-      });
-      return updatedLine
-    }).join('\n')
-  }
 
   // Shape definitions ordered by specificity (multi-char openers first)
   const shapes = [
@@ -92,229 +172,177 @@ function correctMermaidSyntax(rawCode: string): string {
     { open: '(', close: ')' },
     { open: '{', close: '}' },
     { open: '>', close: ']' }
-  ];
-
-  // Arrow patterns to skip over (must not be treated as node shapes)
-  const arrowRegex = /^(--+>|==+>|-\.+-?>|<--+>|<==+>|--+\)|--+\}|--+\]|~~~|<-\.+-?>)/;
-  // Arrow with label: --|label|, ==|label|, -.-|label|
-  const labeledArrowRegex = /^(--+|==+|-\.+-?)\|([^|]*)\|/;
+  ]
 
   function quoteLabel(label: string): string {
-    const clean = label.trim().replace(/^"+|"+$/g, '').replace(/\\"/g, '"');
-    const escaped = clean.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    return `"${escaped}"`;
+    let clean = label.trim()
+    // If already wrapped in quotes, unwrap first
+    if ((clean.startsWith('"') && clean.endsWith('"')) || (clean.startsWith("'") && clean.endsWith("'"))) {
+      clean = clean.slice(1, -1)
+    }
+    // Replace internal double quotes with #quot; entity to prevent Mermaid lexer collision
+    clean = clean.replace(/"/g, '#quot;')
+    // Strip markdown bold and italic
+    clean = clean.replace(/\*\*/g, '').replace(/\*/g, '')
+    // Strip any remaining emojis
+    clean = stripEmojis(clean)
+    return `"${clean}"`
   }
 
-  /**
-   * Find the matching close bracket for a shape, handling nested parens/brackets.
-   * Scans from `start` in `str` looking for `close` sequence.
-   * Returns the index of the first character of `close`, or -1.
-   */
   function findClose(str: string, start: number, close: string): number {
-    // For simple close sequences, just find the last occurrence
-    // before any arrow to handle cases like `A[foo (bar)] --> B[baz]`
-    const sub = str.substring(start);
-    
-    // Find where arrows start (boundary for this node)
-    const arrowBound = sub.search(/\s+(--+>|==+>|-\.+-?>|<--+>|&)\s+/);
-    const searchIn = arrowBound !== -1 ? sub.substring(0, arrowBound) : sub;
-    
-    const idx = searchIn.lastIndexOf(close);
-    return idx !== -1 ? start + idx : -1;
+    const sub = str.substring(start)
+    const arrowBound = sub.search(/\s+(--+>|==+>|-\.+-?>|<--+>|&)\s+/)
+    const searchIn = arrowBound !== -1 ? sub.substring(0, arrowBound) : sub
+    const idx = searchIn.lastIndexOf(close)
+    return idx !== -1 ? start + idx : -1
   }
 
   const lines = c.split('\n').map(line => {
-    let l = line.trim();
+    const indent = line.match(/^\s*/)?.[0] || ''
+    let l = line.trim()
     
     // Skip empty, comments, keywords
-    if (!l || l.startsWith('#') || l.startsWith('%%')) return l;
-    if (/^(end|direction\s|click\s|classDef\s|class\s|linkStyle\s)/i.test(l)) return l;
-    
-    // Strip markdown bold/italic
-    l = l.replace(/\*\*/g, '');
-    l = l.replace(/\*/g, '');
+    if (!l || l.startsWith('#') || l.startsWith('%%')) return line
+    if (/^(end|direction\s|click\s|classDef\s|class\s|linkStyle\s)/i.test(l)) return line
+
+    // Allow diagram header types to pass through untouched
+    if (/^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gitGraph|pie|mindmap|timeline|quadrantChart|xychart|architecture)\b/i.test(l)) {
+      return line
+    }
 
     // Handle subgraph with bracket label: subgraph ID [Label Text]
-    const subgraphMatch = l.match(/^(subgraph\s+[a-zA-Z0-9_-]+\s*\[)(.*?)(\]\s*)$/i);
-    if (subgraphMatch) {
-      const [, prefix, label, suffix] = subgraphMatch;
-      return `${prefix}${quoteLabel(label)}${suffix}`;
+    const subgraphBracketMatch = l.match(/^(subgraph\s+([a-zA-Z0-9_-]+)\s*\[)(.*?)(\]\s*)$/i)
+    if (subgraphBracketMatch) {
+      const [, , sgId, label] = subgraphBracketMatch
+      return `${indent}subgraph ${sgId}[${quoteLabel(label)}]`
     }
     
     // Handle subgraph without brackets (just ID) — pass through
-    if (/^subgraph\s+/i.test(l)) return l;
+    if (/^subgraph\s+/i.test(l)) return line
     
     // Handle style lines — pass through unchanged
-    if (/^style\s+/i.test(l)) return l;
+    if (/^style\s+/i.test(l)) return line
 
-    // Now process the line character by character, handling:
-    // 1. Identifiers followed by shape openers → quote their labels
-    // 2. Arrows → pass through unchanged
-    // 3. & operator → pass through unchanged
-    // 4. Everything else → pass through
-    
-    let result = '';
-    let i = 0;
+    // Convert "-- label -->" to "-->|label|" for rock-solid stability with parens and special chars
+    l = l.replace(/\s+--\s+(.*?)\s+-->\s+/g, (_m, lbl) => ` -->|${stripEmojis(lbl).replace(/\|/g, '/').replace(/"/g, "'").trim()}| `)
+
+    // Process the line tokens and shapes
+    let result = ''
+    let i = 0
     
     while (i < l.length) {
       // Skip whitespace
       if (l[i] === ' ' || l[i] === '\t') {
-        result += l[i];
-        i++;
-        continue;
+        result += l[i]
+        i++
+        continue
       }
       
-      // Check for & operator (used for parallel nodes: A & B --> C)
+      // Check for & operator
       if (l[i] === '&') {
-        result += '&';
-        i++;
-        continue;
+        result += '&'
+        i++
+        continue
       }
 
-      // Check for arrows first — must be detected before shape matching
-      const remaining = l.substring(i);
+      const remaining = l.substring(i)
       
-      // Labeled arrow: --|label|> or ==|label|> 
-      const labeledMatch = remaining.match(labeledArrowRegex);
+      // Labeled arrow: -->|label| or --|label|
+      const labeledMatch = remaining.match(/^(--+|==+|-\.+-?)\|([^|]*)\|(>?)/)
       if (labeledMatch) {
-        // Find the full arrow after the label: --|label|> or --|label|
-        const fullLabeledArrow = remaining.match(/^(--+|==+|-\.+-?)\|([^|]*)\|(>?)/);
-        if (fullLabeledArrow) {
-          result += fullLabeledArrow[0];
-          i += fullLabeledArrow[0].length;
-          continue;
-        }
+        result += labeledMatch[0]
+        i += labeledMatch[0].length
+        continue
       }
       
       // Plain arrow: -->, ==>, -.->
-      const arrowMatch = remaining.match(arrowRegex);
+      const arrowMatch = remaining.match(/^(--+>|==+>|-\.+-?>|<--+>|<==+>|--+\)|--+\}|--+\]|~~~|<-\.+-?>)/)
       if (arrowMatch) {
-        result += arrowMatch[0];
-        i += arrowMatch[0].length;
-        continue;
+        result += arrowMatch[0]
+        i += arrowMatch[0].length
+        continue
       }
 
       // Check for identifier followed by a shape
-      const idMatch = remaining.match(/^([a-zA-Z0-9_-]+)/);
+      const idMatch = remaining.match(/^([a-zA-Z0-9_-]+)/)
       if (idMatch) {
-        const id = idMatch[1];
-        const afterId = l.substring(i + id.length);
+        let id = idMatch[1]
+        if (reservedKeywords.has(id.toLowerCase())) {
+          id = `node_${id}`
+        } else if (subgraphIds.has(id)) {
+          id = `${id}_node`
+        }
+
+        const afterId = l.substring(i + idMatch[1].length)
         
         // Try to match a shape opener after the ID
-        let matched = false;
+        let matched = false
         for (const shape of shapes) {
           if (afterId.startsWith(shape.open)) {
-            const contentStart = i + id.length + shape.open.length;
-            const closeIdx = findClose(l, contentStart, shape.close);
+            const contentStart = i + idMatch[1].length + shape.open.length
+            const closeIdx = findClose(l, contentStart, shape.close)
             
             if (closeIdx !== -1) {
-              const label = l.substring(contentStart, closeIdx);
-              result += id + shape.open + quoteLabel(label) + shape.close;
-              i = closeIdx + shape.close.length;
-              matched = true;
-              break;
+              const label = l.substring(contentStart, closeIdx)
+              result += id + shape.open + quoteLabel(label) + shape.close
+              i = closeIdx + shape.close.length
+              matched = true
+              break
             }
           }
         }
         
         if (!matched) {
-          // Just an identifier with no shape — pass through
-          result += id;
-          i += id.length;
+          result += id
+          i += idMatch[1].length
         }
-        continue;
+        continue
       }
       
       // Any other character — pass through
-      result += l[i];
-      i++;
+      result += l[i]
+      i++
     }
     
-    return result;
-  }).filter(line => line.length > 0);
+    return indent + result
+  })
 
-  return lines.join('\n');
+  return lines.filter(line => line.length > 0).join('\n')
 }
 
-function adjustSvgColors(container: HTMLDivElement, isDark: boolean) {
+// Global FIFO queue to serialize Mermaid parses and renders.
+// Mermaid 11 uses a single global sandbox in document.body and a shared parser state;
+// concurrent renders will collide and cause undeterministic failures.
+let globalRenderQueue: Promise<void> = Promise.resolve()
+
+function enqueueMermaidRender<T>(fn: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    globalRenderQueue = globalRenderQueue
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const res = await fn()
+          resolve(res)
+        } catch (err) {
+          reject(err)
+        }
+      })
+  })
+}
+
+function adjustSvgColors(container: HTMLDivElement) {
   const svg = container.querySelector('svg')
   if (!svg) return
 
   // Center SVG and prevent stretch
   svg.style.display = 'block'
   svg.style.margin = '0 auto'
-
-  const nodeShapes = svg.querySelectorAll('.node rect, .node path, .node polygon, .node circle, .node ellipse, .label-container')
-  const nodeLabels = svg.querySelectorAll('.node text, .node tspan, .node span, .node div, .nodeLabel')
-  const edgePaths = svg.querySelectorAll('.edgePath .path, .edge-thickness-normal')
-  const markers = svg.querySelectorAll('.marker, marker path')
-  const edgeLabelRects = svg.querySelectorAll('.edgeLabel rect')
-  const edgeLabelTexts = svg.querySelectorAll('.edgeLabel text, .edgeLabel span')
-
-  if (isDark) {
-    nodeShapes.forEach(shape => {
-      (shape as SVGElement).style.setProperty('fill', '#1c1d1f', 'important');
-      (shape as SVGElement).style.setProperty('stroke', '#444444', 'important');
-    })
-    nodeLabels.forEach(label => {
-      (label as HTMLElement).style.setProperty('fill', '#f3f4f6', 'important');
-      (label as HTMLElement).style.setProperty('color', '#f3f4f6', 'important');
-    })
-    edgePaths.forEach(path => {
-      (path as SVGElement).style.setProperty('stroke', '#c9553a', 'important');
-    })
-    markers.forEach(marker => {
-      (marker as SVGElement).style.setProperty('fill', '#c9553a', 'important');
-      (marker as SVGElement).style.setProperty('stroke', '#c9553a', 'important');
-    })
-    edgeLabelRects.forEach(rect => {
-      (rect as SVGElement).style.setProperty('fill', '#0b0c0d', 'important');
-    })
-    edgeLabelTexts.forEach(text => {
-      (text as HTMLElement).style.setProperty('fill', '#9ca3af', 'important');
-      (text as HTMLElement).style.setProperty('color', '#9ca3af', 'important');
-    })
-  } else {
-    // Clear all inline overrides to restore default light styles
-    nodeShapes.forEach(shape => {
-      (shape as SVGElement).style.removeProperty('fill');
-      (shape as SVGElement).style.removeProperty('stroke');
-    })
-    nodeLabels.forEach(label => {
-      (label as HTMLElement).style.removeProperty('fill');
-      (label as HTMLElement).style.removeProperty('color');
-    })
-    edgePaths.forEach(path => {
-      (path as SVGElement).style.removeProperty('stroke');
-    })
-    markers.forEach(marker => {
-      (marker as SVGElement).style.removeProperty('fill');
-      (marker as SVGElement).style.removeProperty('stroke');
-    })
-    edgeLabelRects.forEach(rect => {
-      (rect as SVGElement).style.removeProperty('fill');
-    })
-    edgeLabelTexts.forEach(text => {
-      (text as HTMLElement).style.removeProperty('fill');
-      (text as HTMLElement).style.removeProperty('color');
-    })
-  }
 }
 
 export function MermaidRenderer({ code, title }: MermaidProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [error, setError] = useState<string | null>(null)
   const [rendered, setRendered] = useState(0)
-  const [isDark, setIsDark] = useState(() => document.documentElement.getAttribute('data-theme') === 'dark')
-
-  useEffect(() => {
-    const observer = new MutationObserver(() => {
-      const dark = document.documentElement.getAttribute('data-theme') === 'dark'
-      setIsDark(dark)
-    })
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
-    return () => observer.disconnect()
-  }, [])
 
   useEffect(() => {
     if (!containerRef.current || !code) return
@@ -323,36 +351,60 @@ export function MermaidRenderer({ code, title }: MermaidProps) {
 
     const renderDiagram = async () => {
       const cleanCode = correctMermaidSyntax(code)
-      const id = `mermaid-${Math.random().toString(36).slice(2, 9)}`
+      const id = `mermaid_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`
 
       try {
-        // 1. Validate syntax first (does not pollute the DOM)
-        await mermaid.parse(cleanCode)
+        const svg = await enqueueMermaidRender(async () => {
+          // Clean any leftover orphan elements in document.body before rendering
+          document.querySelectorAll('[id^="dmermaid_"], [id^="mermaid_"]').forEach(el => {
+            if (el.parentNode === document.body) el.remove()
+          })
 
-        // 2. Render if syntax is valid
-        const { svg } = await mermaid.render(id, cleanCode)
-        if (isMounted && containerRef.current) {
+          // Strategy 1: Render with fully normalized and corrected syntax
+          try {
+            await mermaid.parse(cleanCode)
+            const res = await mermaid.render(id, cleanCode)
+            if (res && typeof res.svg === 'string' && res.svg.includes('<svg')) {
+              return res.svg
+            }
+          } catch (err1: any) {
+            console.warn('Primary Mermaid render failed, attempting recovery:', err1)
+          }
+
+          // Strategy 2: If subgraph nesting or styles caused failure, strip subgraphs and styles
+          const simplified = cleanCode
+            .split('\n')
+            .filter(l => !/^\s*(subgraph\b|end\s*$|classDef\b|class\b|style\b|linkStyle\b)/i.test(l))
+            .join('\n')
+
+          const fallbackId = `mermaid_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`
+          await mermaid.parse(simplified)
+          const res = await mermaid.render(fallbackId, simplified)
+          if (res && typeof res.svg === 'string' && res.svg.includes('<svg')) {
+            return res.svg
+          }
+
+          throw new Error('Mermaid failed to generate a valid SVG diagram')
+        })
+
+        if (isMounted && containerRef.current && svg) {
           containerRef.current.innerHTML = svg
           setError(null)
           setRendered(prev => prev + 1)
+        } else if (isMounted) {
+          setError('Failed to render diagram')
         }
-      } catch (e: any) {
-        console.warn('Mermaid render error:', e)
+      } catch (err: any) {
+        console.warn('All Mermaid render strategies failed:', err)
         if (isMounted) {
-          setError(e?.message || 'Failed to render diagram')
+          setError('Failed to render diagram')
         }
-
-        // Clean up any error element injected by Mermaid in document.body
-        const badElement = document.getElementById(id) || document.getElementById(`dmermaid-${id}`)
-        if (badElement) {
-          badElement.remove()
-        }
-
-        // Remove any leaked SVG error elements at the root body level
-        const bodySvgs = document.querySelectorAll('body > svg')
-        bodySvgs.forEach((svgEl) => {
-          if (svgEl.id.startsWith('mermaid-') || svgEl.innerHTML.includes('Syntax error')) {
-            svgEl.remove()
+      } finally {
+        // Clean up any leaked DOM elements injected by Mermaid in document.body
+        const badElements = document.querySelectorAll(`[id*="${id}"], [id^="dmermaid_"], body > svg`)
+        badElements.forEach(el => {
+          if (el.innerHTML?.includes('Syntax error') || el.id?.startsWith('mermaid_') || el.id?.startsWith('dmermaid_')) {
+            el.remove()
           }
         })
       }
@@ -367,23 +419,56 @@ export function MermaidRenderer({ code, title }: MermaidProps) {
 
   useEffect(() => {
     if (containerRef.current) {
-      adjustSvgColors(containerRef.current, isDark)
+      adjustSvgColors(containerRef.current)
     }
-  }, [isDark, rendered, error])
-
-  if (error) {
-    return (
-      <div className="dd-mermaid-error">
-        {title && <div className="dd-mermaid-title">{title}</div>}
-        <pre className="dd-mermaid-fallback">{code}</pre>
-      </div>
-    )
-  }
+  }, [rendered, error])
 
   return (
     <div className="dd-mermaid-wrapper">
-      {title && <div className="dd-mermaid-title">{title}</div>}
-      <div ref={containerRef} className="dd-mermaid-container" />
+      {title && !error && <div className="dd-mermaid-title">{title}</div>}
+      <div 
+        ref={containerRef} 
+        className="dd-mermaid-container" 
+        style={{ display: error ? 'none' : 'flex' }}
+      />
+      {error && (
+        <div style={{
+          margin: '16px 0',
+          borderRadius: '8px',
+          border: '1px solid var(--border)',
+          background: 'var(--bg-secondary)',
+          overflow: 'hidden'
+        }}>
+          <div style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            padding: '8px 14px',
+            background: 'var(--bg-hover)',
+            borderBottom: '1px solid var(--border)',
+            fontSize: '11px',
+            fontWeight: 600,
+            color: 'var(--text-muted)',
+            textTransform: 'uppercase',
+            letterSpacing: '0.05em'
+          }}>
+            <span>{title || 'Workflow Architecture (Text View)'}</span>
+            <span style={{ fontSize: '10px', color: 'var(--accent-primary)', fontWeight: 700 }}>Diagram</span>
+          </div>
+          <pre style={{
+            margin: 0,
+            padding: '14px 16px',
+            fontSize: '12px',
+            fontFamily: 'var(--font-mono)',
+            lineHeight: 1.5,
+            color: 'var(--text-body)',
+            overflowX: 'auto',
+            background: 'transparent'
+          }}>
+            {code}
+          </pre>
+        </div>
+      )}
     </div>
   )
 }

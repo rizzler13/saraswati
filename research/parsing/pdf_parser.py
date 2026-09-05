@@ -37,6 +37,31 @@ def extract_text_from_pdf(pdf_bytes: bytes, max_pages: int = 25) -> str:
         return ""
 
 
+def _compress_pixmap_to_jpeg(pix, max_dim: int = 750, quality: int = 75) -> tuple[str, int, int]:
+    """Compress PyMuPDF pixmap to max_dim JPEG base64 and return (data_uri, width, height)."""
+    try:
+        import fitz
+        if pix.n >= 5:
+            pix = fitz.Pixmap(fitz.csRGB, pix)
+        elif pix.n == 1:
+            pix = fitz.Pixmap(fitz.csRGB, pix)
+
+        w, h = pix.width, pix.height
+        if max(w, h) > max_dim:
+            scale = max_dim / float(max(w, h))
+            new_w = max(1, int(w * scale))
+            new_h = max(1, int(h * scale))
+            pix = fitz.Pixmap(pix, new_w, new_h, None)
+            w, h = new_w, new_h
+
+        jpeg_bytes = pix.tobytes("jpeg", jpg_quality=quality)
+        b64 = base64.b64encode(jpeg_bytes).decode("utf-8")
+        return f"data:image/jpeg;base64,{b64}", w, h
+    except Exception as e:
+        logger.warning(f"Pixmap compression failed: {e}")
+        return "", 0, 0
+
+
 def extract_figures_from_pdf(
     pdf_bytes: bytes,
     max_figures: int = 8,
@@ -76,39 +101,43 @@ def extract_figures_from_pdf(
 
                 xref = img[0]
                 try:
-                    # Rule 0: Skip images with no placement rects on the page
-                    rects = page.get_image_rects(xref)
-                    if not rects:
-                        logger.info(f"Page {page_num+1}: skipping image {xref} with no page placement rects")
+                    base_image = doc.extract_image(xref)
+                    if not base_image:
                         continue
 
-                    r = rects[0]
-                    pt_width = r.width
-                    pt_height = r.height
+                    width = base_image.get("width", 0)
+                    height = base_image.get("height", 0)
+                    image_bytes = base_image["image"]
+
+                    # Rule 0: Skip images with no placement rects on the page (unless they are large Form XObjects)
+                    rects = page.get_image_rects(xref)
+                    if not rects:
+                        if width < 300 or height < 200:
+                            logger.info(f"Page {page_num+1}: skipping image {xref} with no rects and small pixels ({width}x{height})")
+                            continue
+                        r = None
+                        pt_width = width
+                        pt_height = height
+                        logger.info(f"Page {page_num+1}: processing form XObject image {xref} ({width}x{height} px)")
+                    else:
+                        r = rects[0]
+                        pt_width = r.width
+                        pt_height = r.height
 
                     # Rule 0.1: Skip small inline images/icons/sub-components (width < 120 pt or height < 80 pt)
                     if pt_width < 120 or pt_height < 80:
                         logger.info(f"Page {page_num+1}: skipping small inline image {xref} (width={pt_width:.1f}, height={pt_height:.1f} pt)")
                         continue
 
-                    base_image = doc.extract_image(xref)
-                    if not base_image:
-                        continue
-
-                    image_bytes = base_image["image"]
-                    width = base_image.get("width", 0)
-                    height = base_image.get("height", 0)
-                    
                     # Rule 1: Size in bytes filter
                     if len(image_bytes) < min_size:
                         continue
 
                     # Rule 2: Minimum dimensions to filter out tiny icons and assets
-                    # Real figures must be readable
                     if max(width, height) < 250 or min(width, height) < 120:
                         continue
 
-                    # Rule 3: Aspect Ratio Limit (filters out banner lines, dividers, margins)
+                    # Rule 3: Aspect Ratio Limit
                     aspect_ratio = width / height if height > 0 else 0
                     if aspect_ratio < 0.25 or aspect_ratio > 4.0:
                         continue
@@ -116,7 +145,7 @@ def extract_figures_from_pdf(
                     # Rule 4: Strict Page 1 logo/header filter
                     if page_num == 0:
                         # If image is in top 30% of page 1, and not huge, skip it (logo)
-                        if r.y1 < page.rect.height * 0.30:
+                        if r and r.y1 < page.rect.height * 0.30:
                             if r.width < page.rect.width * 0.7 or r.height < page.rect.height * 0.35:
                                 logger.info(f"Skipping page 1 logo/header at rect {r}")
                                 continue
@@ -146,16 +175,19 @@ def extract_figures_from_pdf(
                         continue
                     seen_hashes.add(img_hash)
 
-                    # Convert to PNG/JPEG base64 data URI
-                    ext = base_image.get("ext", "png")
-                    if ext in ("png", "jpeg", "jpg"):
-                        b64 = base64.b64encode(image_bytes).decode("utf-8")
-                        mime = "image/png" if ext == "png" else "image/jpeg"
+                    # Compress image to optimized JPEG URI (max 750px width, quality 75)
+                    try:
+                        pix = fitz.Pixmap(doc, xref)
+                        data_uri, c_w, c_h = _compress_pixmap_to_jpeg(pix, max_dim=750, quality=75)
+                    except Exception:
+                        data_uri = ""
+
+                    if data_uri:
                         figures.append({
-                            "data": f"data:{mime};base64,{b64}",
+                            "data": data_uri,
                             "page": page_num + 1,
-                            "width": width,
-                            "height": height,
+                            "width": c_w or width,
+                            "height": c_h or height,
                         })
                         page_extracted += 1
                         extracted_pages.add(page_num + 1)
@@ -174,13 +206,18 @@ def extract_figures_from_pdf(
                 continue
 
             page = doc[page_num]
-            text = page.get_text("text").lower()
-            # Find pages containing Figure captions
-            if "figure " in text or "fig. " in text:
+            text = page.get_text("text")
+            
+            # Use regex to find pages containing Figure captions (e.g. Figure 1, Fig 2, Fig. 3)
+            import re
+            pattern = re.compile(r"\b(figure|fig\.|fig)\b\s*\d+", re.IGNORECASE)
+            has_caption = bool(pattern.search(text))
+
+            if has_caption:
                 try:
                     # Find caption rects
                     caption_rects = []
-                    for keyword in ["figure ", "fig. "]:
+                    for keyword in ["figure", "fig.", "fig "]:
                         rects = page.search_for(keyword)
                         if rects:
                             caption_rects.extend(rects)
@@ -217,10 +254,9 @@ def extract_figures_from_pdf(
                             if dist < 450:
                                 near_drawings.append(r)
                         
-                        target_drawings = near_drawings if near_drawings else draw_rects
-                        if target_drawings:
-                            bbox = target_drawings[0]
-                            for r in target_drawings[1:]:
+                        if near_drawings:
+                            bbox = near_drawings[0]
+                            for r in near_drawings[1:]:
                                 bbox = bbox | r
                             # Union with caption so it is included in crop
                             bbox = bbox | cap_union
@@ -241,42 +277,30 @@ def extract_figures_from_pdf(
                                 
                             crop_rect = fitz.Rect(x0, y0, x1, y1)
 
-                    if not crop_rect or crop_rect.width < 80 or crop_rect.height < 80:
-                        # Smart vertical crop fallback based on caption location (top/bottom half)
-                        if caption_rects:
-                            cr = caption_rects[0]
-                            if cr.y0 > page.rect.height * 0.5:
-                                # Caption is in bottom half, figure is likely above it
-                                y0 = max(0, cr.y0 - 380)
-                                y1 = min(page.rect.height, cr.y1 + 20)
-                            else:
-                                # Caption is in top half, figure is likely below it
-                                y0 = max(0, cr.y0 - 20)
-                                y1 = min(page.rect.height, cr.y1 + 380)
-                            x0 = max(0, page.rect.width * 0.05)
-                            x1 = min(page.rect.width, page.rect.width * 0.95)
-                            crop_rect = fitz.Rect(x0, y0, x1, y1)
-                        else:
-                            crop_rect = page.rect
-
-                    # Render only the cropped figure area as a high-resolution snapshot
-                    pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), clip=crop_rect)
-                    png_bytes = pix.tobytes("png")
-                    
-                    img_hash = hashlib.md5(png_bytes).hexdigest()
-                    if img_hash in seen_hashes:
+                    if not crop_rect:
+                        logger.info(f"Page {page_num_1}: skipping vector fallback because no drawings were found near the caption")
                         continue
-                    seen_hashes.add(img_hash)
-                    
-                    b64 = base64.b64encode(png_bytes).decode("utf-8")
-                    figures.append({
-                        "data": f"data:image/png;base64,{b64}",
-                        "page": page_num_1,
-                        "width": pix.width,
-                        "height": pix.height,
-                    })
-                    extracted_pages.add(page_num_1)
-                    logger.info(f"Rendered vector figure fallback snapshot for page {page_num_1}")
+
+                    if crop_rect.width < 80 or crop_rect.height < 80:
+                        logger.info(f"Page {page_num_1}: skipping vector fallback because crop area is too small ({crop_rect.width:.1f}x{crop_rect.height:.1f})")
+                        continue
+
+                    # Render cropped figure area as compressed JPEG snapshot
+                    pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), clip=crop_rect)
+                    data_uri, c_w, c_h = _compress_pixmap_to_jpeg(pix, max_dim=750, quality=75)
+
+                    if data_uri:
+                        img_hash = hashlib.md5(data_uri.encode()).hexdigest()
+                        if img_hash not in seen_hashes:
+                            seen_hashes.add(img_hash)
+                            figures.append({
+                                "data": data_uri,
+                                "page": page_num_1,
+                                "width": c_w,
+                                "height": c_h,
+                            })
+                            extracted_pages.add(page_num_1)
+                            logger.info(f"Rendered vector figure fallback snapshot for page {page_num_1}")
                 except Exception as e:
                     logger.debug(f"Failed to render fallback page {page_num}: {e}")
                     continue

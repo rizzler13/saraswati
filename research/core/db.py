@@ -48,9 +48,27 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_score ON papers(score DESC)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_category ON papers(category)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_date ON papers(date DESC)")
+
+        # Deep dive index table for sub-20ms listings without S3 scanning
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS deep_dives_index (
+            paper_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            category TEXT,
+            tags TEXT,
+            generated_at DOUBLE PRECISION DEFAULT 0.0,
+            status TEXT DEFAULT 'complete',
+            reading_time_min INTEGER DEFAULT 6,
+            summary_snippet TEXT,
+            updated_at INTEGER
+        )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_dd_index_gen ON deep_dives_index(generated_at DESC)")
     else:
         # SQLite initialization
         DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS papers (
             id TEXT PRIMARY KEY,
@@ -75,18 +93,89 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_score ON papers(score DESC)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_category ON papers(category)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_date ON papers(date DESC)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_trending ON papers(date DESC, hf_upvotes DESC, score DESC)")
+
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS deep_dives_index (
+            paper_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            category TEXT,
+            tags TEXT,
+            generated_at REAL DEFAULT 0.0,
+            status TEXT DEFAULT 'complete',
+            reading_time_min INTEGER DEFAULT 6,
+            summary_snippet TEXT,
+            updated_at INTEGER
+        )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_dd_index_gen ON deep_dives_index(generated_at DESC)")
 
     conn.commit()
+
+    # Check if database is empty; if so, populate from local disk cache instantly
+    try:
+        cursor.execute("SELECT COUNT(*) FROM papers")
+        row = cursor.fetchone()
+        count = row[0] if row else 0
+        if count == 0:
+            cache_file = DB_PATH.parent / "cache" / "papers.json"
+            if cache_file.exists():
+                seed_data = json.loads(cache_file.read_text())
+                if isinstance(seed_data, list) and seed_data:
+                    conn.close()
+                    upsert_papers(seed_data)
+                    return
+    except Exception as e:
+        pass
+
     conn.close()
+
+_pg_pool = None
+
+class PooledConnectionWrapper:
+    """Wraps a psycopg2 connection from pool so that calling .close() returns it to pool."""
+    def __init__(self, conn, pool_ref):
+        self._conn = conn
+        self._pool_ref = pool_ref
+
+    def close(self):
+        if self._pool_ref and not self._conn.closed:
+            try:
+                self._pool_ref.putconn(self._conn)
+            except Exception:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+        else:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
 
 def get_connection():
     """Return a database connection configured to work with dict row factory."""
+    global _pg_pool
     if IS_POSTGRES:
         import psycopg2
-        # Update connection string from postgres:// to postgresql:// if needed
+        from psycopg2 import pool
         conn_str = DATABASE_URL
         if conn_str.startswith("postgres://"):
             conn_str = conn_str.replace("postgres://", "postgresql://", 1)
+        if _pg_pool is None:
+            try:
+                _pg_pool = pool.ThreadedConnectionPool(minconn=1, maxconn=10, dsn=conn_str)
+            except Exception:
+                _pg_pool = None
+        if _pg_pool is not None:
+            try:
+                conn = _pg_pool.getconn()
+                return PooledConnectionWrapper(conn, _pg_pool)
+            except Exception:
+                pass
         conn = psycopg2.connect(conn_str)
         return conn
     else:
@@ -211,6 +300,10 @@ def query_trending_papers(page: int = 1, limit: int = 50, category: Optional[str
         sql += " WHERE LOWER(category) = LOWER(?)"
         params.append(category.strip())
 
+    # Prioritize papers with community signal (HF upvotes) over raw arXiv crawl results.
+    # Within each tier, sort by score (which combines upvotes, GitHub stars, recency).
+    sql += " ORDER BY (CASE WHEN hf_upvotes > 0 THEN 1 ELSE 0 END) DESC, score DESC, date DESC LIMIT ? OFFSET ?"
+    params.extend([limit, offset])
     cursor.execute(get_placeholder(sql), params)
     rows = cursor.fetchall()
     conn.close()
@@ -282,4 +375,83 @@ def search_local_papers(query: str, limit: int = 50) -> list[dict]:
             d["tags"] = []
         results.append(d)
         
+    return results
+
+def upsert_deep_dive_index(dive: dict):
+    """Insert or update a deep dive metadata entry in the index."""
+    conn = get_connection()
+    cursor = get_cursor(conn)
+    import time
+    now = int(time.time())
+
+    query = """
+    INSERT INTO deep_dives_index (
+        paper_id, title, category, tags, generated_at, status, reading_time_min, summary_snippet, updated_at
+    ) VALUES (
+        :paper_id, :title, :category, :tags, :generated_at, :status, :reading_time_min, :summary_snippet, :updated_at
+    )
+    ON CONFLICT(paper_id) DO UPDATE SET
+        title = excluded.title,
+        category = COALESCE(excluded.category, deep_dives_index.category),
+        tags = COALESCE(excluded.tags, deep_dives_index.tags),
+        generated_at = excluded.generated_at,
+        status = excluded.status,
+        reading_time_min = excluded.reading_time_min,
+        summary_snippet = excluded.summary_snippet,
+        updated_at = excluded.updated_at
+    """
+    tags_val = json.dumps(dive.get("tags", [])) if isinstance(dive.get("tags"), list) else dive.get("tags")
+    cursor.execute(get_placeholder(query), {
+        "paper_id": str(dive.get("paper_id", "")),
+        "title": str(dive.get("title", "")),
+        "category": dive.get("category"),
+        "tags": tags_val,
+        "generated_at": float(dive.get("generated_at", now)),
+        "status": str(dive.get("status", "complete")),
+        "reading_time_min": int(dive.get("reading_time_min", 6)),
+        "summary_snippet": str(dive.get("summary_snippet", ""))[:500],
+        "updated_at": now
+    })
+    conn.commit()
+    conn.close()
+
+def get_deep_dives_index(limit: int = 150, category: Optional[str] = None, query_str: Optional[str] = None) -> list[dict]:
+    """Fetch deep dives index from database (sub-20ms)."""
+    conn = get_connection()
+    cursor = get_cursor(conn)
+
+    sql = "SELECT * FROM deep_dives_index"
+    params = []
+    conditions = []
+
+    if category and category.strip() and category.lower() != "all":
+        conditions.append("LOWER(category) = LOWER(?)")
+        params.append(category.strip())
+
+    if query_str and query_str.strip():
+        conditions.append("(LOWER(title) LIKE LOWER(?) OR LOWER(paper_id) LIKE LOWER(?))")
+        like_term = f"%{query_str.strip()}%"
+        params.extend([like_term, like_term])
+
+    if conditions:
+        sql += " WHERE " + " AND ".join(conditions)
+
+    sql += " ORDER BY generated_at DESC LIMIT ?"
+    params.append(limit)
+
+    cursor.execute(get_placeholder(sql), params)
+    rows = cursor.fetchall()
+    conn.close()
+
+    results = []
+    for r in rows:
+        d = dict(r)
+        if isinstance(d.get("tags"), str):
+            try:
+                d["tags"] = json.loads(d["tags"])
+            except Exception:
+                d["tags"] = []
+        elif d.get("tags") is None:
+            d["tags"] = []
+        results.append(d)
     return results

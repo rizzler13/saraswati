@@ -37,33 +37,51 @@ S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME")
 APP_NAME = "saraswati"
 STAGE = "prod"
 
-def check_requirements():
+def _get_executable(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    search_paths = [
+        f"/usr/local/bin/{name}",
+        f"/opt/homebrew/bin/{name}",
+        f"/Applications/Docker.app/Contents/Resources/bin/{name}",
+    ]
+    for p in search_paths:
+        if os.path.exists(p):
+            return p
+    return name
+
+DOCKER_BIN = _get_executable("docker")
+NPM_BIN = _get_executable("npm")
+
+def check_requirements(frontend_only: bool = False):
     print("🔍 Checking prerequisites...")
     
     missing = []
     if not AWS_ACCESS_KEY_ID: missing.append("AWS_ACCESS_KEY_ID")
     if not AWS_SECRET_ACCESS_KEY: missing.append("AWS_SECRET_ACCESS_KEY")
-    if not DATABASE_URL: missing.append("DATABASE_URL")
+    if not frontend_only and not DATABASE_URL: missing.append("DATABASE_URL")
     
     if missing:
         print(f"❌ Error: Missing credentials/configs in environment or .env file: {', '.join(missing)}")
         print("Please configure them in your .env file before deploying.")
         sys.exit(1)
         
-    # Check Docker
-    try:
-        subprocess.run(["docker", "info"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-        print("✅ Docker is running.")
-    except subprocess.TimeoutExpired:
-        print("❌ Error: Docker check timed out (10s). Please check if Docker Desktop is frozen or if macOS is prompting for keychain access.")
-        sys.exit(1)
-    except Exception:
-        print("❌ Error: Docker is not running or not installed. AWS Lambda container build requires Docker.")
-        sys.exit(1)
+    # Check Docker (only required for backend container build)
+    if not frontend_only:
+        try:
+            subprocess.run([DOCKER_BIN, "info"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            print("✅ Docker is running.")
+        except subprocess.TimeoutExpired:
+            print("❌ Error: Docker check timed out (10s). Please check if Docker Desktop is open.")
+            sys.exit(1)
+        except Exception as e:
+            print(f"❌ Error: Docker is not running or not installed ({e}). AWS Lambda container build requires Docker.")
+            sys.exit(1)
         
     # Check npm
     try:
-        subprocess.run(["npm", "--version"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([NPM_BIN, "--version"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print("✅ npm is installed.")
     except Exception:
         print("❌ Error: npm is not installed. Frontend build requires Node/npm.")
@@ -232,11 +250,11 @@ def build_and_push_container(ecr_client, account_id):
     try:
         resp = ecr_client.create_repository(repositoryName=repo_name)
         repository_uri = resp["repository"]["repositoryUri"]
-        print(f"✅ Created ECR repository: {repository_uri}")
+        print(f"Created ECR repository: {repository_uri}")
     except ecr_client.exceptions.RepositoryAlreadyExistsException:
         resp = ecr_client.describe_repositories(repositoryNames=[repo_name])
         repository_uri = resp["repositories"][0]["repositoryUri"]
-        print(f"ℹ️ ECR repository already exists: {repository_uri}")
+        print(f"ECR repository already exists: {repository_uri}")
         
     # 2. Write Dockerfile.lambda dynamically
     dockerfile_content = """FROM public.ecr.aws/lambda/python:3.12
@@ -268,7 +286,7 @@ CMD [ "research.server_lambda.handler" ]
     username, password = base64.b64decode(token).decode("utf-8").split(":")
     
     login_cmd = [
-        "docker", "login",
+        DOCKER_BIN, "login",
         "--username", username,
         "--password-stdin",
         f"{account_id}.dkr.ecr.{AWS_REGION}.amazonaws.com"
@@ -280,7 +298,7 @@ CMD [ "research.server_lambda.handler" ]
     print(f"🛠️ Building Lambda-compatible Docker image: {image_tag}...")
     # Build for Linux/amd64 (or arm64, but amd64 is universally safe for standard Lambda execution)
     build_cmd = [
-        "docker", "build",
+        DOCKER_BIN, "build",
         "--platform", "linux/amd64",
         "--provenance=false",
         "--sbom=false",
@@ -292,7 +310,7 @@ CMD [ "research.server_lambda.handler" ]
     
     # 5. Docker Push
     print(f"🚀 Pushing image to ECR...")
-    push_cmd = ["docker", "push", image_tag]
+    push_cmd = [DOCKER_BIN, "push", image_tag]
     subprocess.run(push_cmd, check=True)
     
     # Clean up Dockerfile
@@ -424,7 +442,7 @@ def create_cloudfront_distribution(cloudfront_client, web_bucket):
                 if origin['DomainName'] == origin_domain:
                     dist_id = dist['Id']
                     domain_name = dist['DomainName']
-                    print(f"ℹ️ CloudFront Distribution already exists: {domain_name} (ID: {dist_id})")
+                    print(f" CloudFront Distribution already exists: {domain_name} (ID: {dist_id})")
                     break
             if dist_id:
                 break
@@ -443,7 +461,7 @@ def create_cloudfront_distribution(cloudfront_client, web_bucket):
                 sans = desc.get("SubjectAlternativeNames", [])
                 if "research.saraswati.work.gd" in sans or "*.saraswati.work.gd" in sans:
                     cert_arn = c["CertificateArn"]
-                    print(f"✅ Found ACM SSL Certificate covering subdomains: {cert_arn}")
+                    print(f" Found ACM SSL Certificate covering subdomains: {cert_arn}")
                     break
         except Exception as e:
             print(f"⚠️ Error querying ACM certificate: {e}")
@@ -543,9 +561,9 @@ def create_cloudfront_distribution(cloudfront_client, web_bucket):
             )
             dist_id = resp['Distribution']['Id']
             domain_name = resp['Distribution']['DomainName']
-            print(f"✅ Created CloudFront Distribution: {domain_name}")
+            print(f" Created CloudFront Distribution: {domain_name}")
         except Exception as e:
-            print(f"⚠️ Error creating CloudFront distribution: {e}")
+            print(f" Error creating CloudFront distribution: {e}")
             print("Falling back to raw S3 website hosting...")
     else:
         # Update existing distribution if needed
@@ -595,12 +613,12 @@ def create_cloudfront_distribution(cloudfront_client, web_bucket):
                     IfMatch=etag,
                     DistributionConfig=config
                 )
-                print("✅ Submitted CloudFront distribution updates successfully.")
+                print(" Submitted CloudFront distribution updates successfully.")
             else:
-                print("ℹ️ CloudFront configuration is already up-to-date.")
+                print(" CloudFront configuration is already up-to-date.")
                 
         except Exception as e:
-            print(f"⚠️ Failed to update CloudFront distribution: {e}")
+            print(f" Failed to update CloudFront distribution: {e}")
 
     if domain_name:
         url = f"https://{custom_domains[0]}" if cert_arn else f"https://{domain_name}"
@@ -623,7 +641,7 @@ export const API_BASE_URL = "{api_url}";
     try:
         # Build Vite project
         print("🛠️ Running frontend build...")
-        subprocess.run(["npm", "run", "build"], cwd="ui", shell=False, check=True)
+        subprocess.run([NPM_BIN, "run", "build"], cwd="ui", shell=False, check=True)
         
         # Upload build/dist directory to S3
         dist_dir = Path("ui/dist")
@@ -653,25 +671,180 @@ export const API_BASE_URL = "{api_url}";
                     ExtraArgs={"ContentType": content_type}
                 )
                 file_count += 1
-        print(f"✅ Successfully uploaded {file_count} files to S3.")
+        print(f" Successfully uploaded {file_count} files to S3.")
         
     finally:
         # Restore original config.ts to avoid polluting git working tree
         if original_config:
             config_file_path.write_text(original_config)
 
+
+def setup_eventbridge_schedules(events_client, lambda_client, func_name, func_arn):
+    """Set up EventBridge scheduled rules to keep HF papers fresh in the cloud.
+    
+    Lambda doesn't have persistent background tasks, so we use EventBridge
+    cron rules to periodically invoke the Lambda with a crawl action.
+    """
+    print("⏰ Setting up EventBridge scheduled rules for automated paper refresh...")
+    
+    account_id = func_arn.split(":")[4]
+    region = func_arn.split(":")[3]
+    
+    # Clean up old rules
+    old_rules = ["saraswati-3hour-paper-crawler"]
+    for old_rule in old_rules:
+        try:
+            # Remove targets first (required before deleting rule)
+            events_client.remove_targets(Rule=old_rule, Ids=["saraswati-lambda-target"])
+            events_client.delete_rule(Name=old_rule)
+            print(f"  🧹 Cleaned up old rule: {old_rule}")
+        except Exception:
+            pass
+    
+    schedules = [
+        {
+            "name": "saraswati-6hour-hf-refresh",
+            "schedule": "rate(6 hours)",
+            "payload": {"action": "crawl_trending_papers"},
+            "description": "Refresh HF daily papers + arXiv every 6 hours",
+        },
+        {
+            "name": "saraswati-daily-backfill",
+            "schedule": "rate(24 hours)",
+            "payload": {"action": "crawl_trending_papers"},
+            "description": "Daily safety-net backfill of past 7 days of HF papers",
+        },
+    ]
+    
+    for sched in schedules:
+        rule_name = sched["name"]
+        
+        # Create or update rule
+        try:
+            events_client.put_rule(
+                Name=rule_name,
+                ScheduleExpression=sched["schedule"],
+                State="ENABLED",
+                Description=sched["description"],
+            )
+            print(f"  ✅ Rule: {rule_name} ({sched['schedule']})")
+        except Exception as e:
+            print(f"  ❌ Failed to create rule {rule_name}: {e}")
+            continue
+        
+        # Add Lambda as the target
+        try:
+            events_client.put_targets(
+                Rule=rule_name,
+                Targets=[
+                    {
+                        "Id": "saraswati-lambda-target",
+                        "Arn": func_arn,
+                        "Input": json.dumps(sched["payload"]),
+                    }
+                ],
+            )
+        except Exception as e:
+            print(f"  ⚠️ Failed to set target for {rule_name}: {e}")
+        
+        # Grant EventBridge permission to invoke Lambda
+        try:
+            lambda_client.add_permission(
+                FunctionName=func_name,
+                StatementId=f"eventbridge-{rule_name}",
+                Action="lambda:InvokeFunction",
+                Principal="events.amazonaws.com",
+                SourceArn=f"arn:aws:events:{region}:{account_id}:rule/{rule_name}",
+            )
+        except lambda_client.exceptions.ResourceConflictException:
+            pass  # Permission already exists
+        except Exception as e:
+            print(f"  ⚠️ Permission for {rule_name}: {e}")
+    
+    print("  ✅ EventBridge schedules configured successfully!")
+
+
 def main():
     print("==================================================")
     print("    Saraswati Research Engine Deployment script   ")
     print("==================================================")
     
-    check_requirements()
+    frontend_only = "--frontend-only" in sys.argv or "--frontend" in sys.argv or "-f" in sys.argv
+    if frontend_only:
+        print("⚡ FAST MODE: Frontend-only deployment enabled")
+    
+    check_requirements(frontend_only=frontend_only)
     
     clients = get_boto_clients()
     
     # Get Account ID
     account_id = clients["sts"].get_caller_identity()["Account"]
     print(f"👤 AWS Caller Account ID: {account_id}")
+    
+    if frontend_only:
+        suffix = f"{account_id}-{AWS_REGION}"
+        web_bucket = f"{APP_NAME}-frontend-{suffix}"
+        
+        # 1. Verify/create web hosting bucket
+        try:
+            if AWS_REGION == "us-east-1":
+                clients["s3"].create_bucket(Bucket=web_bucket)
+            else:
+                clients["s3"].create_bucket(
+                    Bucket=web_bucket,
+                    CreateBucketConfiguration={"LocationConstraint": AWS_REGION}
+                )
+            clients["s3"].put_bucket_website(
+                Bucket=web_bucket,
+                WebsiteConfiguration={"ErrorDocument": {"Key": "index.html"}, "IndexDocument": {"Suffix": "index.html"}}
+            )
+            print(f"✅ S3 Web Bucket ready: {web_bucket}")
+        except clients["s3"].exceptions.BucketAlreadyOwnedByYou:
+            print(f"ℹ️ S3 Web Bucket exists: {web_bucket}")
+        except Exception as e:
+            print(f"ℹ️ S3 Web Bucket: {web_bucket} ({e})")
+            
+        # 2. Find live API Gateway endpoint
+        api_url = "https://3l5o26axp4.execute-api.us-east-1.amazonaws.com"
+        try:
+            apis = clients["apigatewayv2"].get_apis().get("Items", [])
+            for a in apis:
+                if "saraswati" in a.get("Name", "").lower():
+                    api_url = a.get("ApiEndpoint", api_url)
+                    break
+        except Exception:
+            pass
+        print(f"🔗 Live API Endpoint: {api_url}")
+        
+        # 3. Create/Get CloudFront Distribution
+        frontend_url, dist_id = create_cloudfront_distribution(clients["cloudfront"], web_bucket)
+        
+        # 4. Build and deploy frontend
+        build_and_deploy_frontend(clients["s3"], web_bucket, api_url)
+        
+        # 5. Invalidate CloudFront cache
+        if dist_id:
+            try:
+                import time
+                print(f"🔄 Invalidating CloudFront cache for distribution {dist_id}...")
+                clients["cloudfront"].create_invalidation(
+                    DistributionId=dist_id,
+                    InvalidationBatch={
+                        'Paths': {'Quantity': 1, 'Items': ['/*']},
+                        'CallerReference': f"invalidation-{int(time.time())}"
+                    }
+                )
+                print("✅ CloudFront cache invalidation request submitted successfully.")
+            except Exception as e:
+                print(f"⚠️ Warning: Failed to invalidate CloudFront cache: {e}")
+                
+        print("\n==================================================")
+        print("🎉 FRONTEND DEPLOYMENT COMPLETE!")
+        print("==================================================")
+        print(f"🌐 Live Application URL (HTTPS): {frontend_url}")
+        print(f"🔗 Live API Endpoint:            {api_url}")
+        print("==================================================\n")
+        return
     
     # 1. Create S3 Buckets
     cache_bucket, web_bucket = create_s3_buckets(clients["s3"], account_id)
@@ -687,19 +860,27 @@ def main():
     
     # 5. Create API Gateway
     api_url = create_api_gateway(clients["apigatewayv2"], clients["lambda"], func_name, func_arn)
-    print(f"✅ Live API URL: {api_url}")
+    print(f" Live API URL: {api_url}")
     
-    # Create/Get CloudFront Distribution (HTTPS)
+    # 6. Set up EventBridge schedules (6h refresh + 24h backfill)
+    events_client = boto3.Session(
+        aws_access_key_id=AWS_ACCESS_KEY_ID,
+        aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
+        region_name=AWS_REGION
+    ).client("events")
+    setup_eventbridge_schedules(events_client, clients["lambda"], func_name, func_arn)
+    
+    # 7. Create/Get CloudFront Distribution (HTTPS)
     frontend_url, dist_id = create_cloudfront_distribution(clients["cloudfront"], web_bucket)
     
-    # 6. Build and Deploy frontend
+    # 8. Build and Deploy frontend
     build_and_deploy_frontend(clients["s3"], web_bucket, api_url)
 
-    # 7. Invalidate CloudFront Cache to ensure new assets load instantly
+    # 9. Invalidate CloudFront Cache to ensure new assets load instantly
     if dist_id:
         try:
             import time
-            print(f"🧹 Invalidating CloudFront cache for distribution {dist_id}...")
+            print(f"Invalidating CloudFront cache for distribution {dist_id}...")
             clients["cloudfront"].create_invalidation(
                 DistributionId=dist_id,
                 InvalidationBatch={
@@ -710,16 +891,18 @@ def main():
                     'CallerReference': f"invalidation-{int(time.time())}"
                 }
             )
-            print("✅ CloudFront cache invalidation request submitted successfully.")
+            print(" CloudFront cache invalidation request submitted successfully.")
         except Exception as e:
-            print(f"⚠️ Warning: Failed to invalidate CloudFront cache: {e}")
+            print(f" Warning: Failed to invalidate CloudFront cache: {e}")
     
-    print("\n🎉 ==================================================")
-    print("🎉 DEPLOYMENT COMPLETE!")
-    print("🎉 ==================================================")
-    print(f"🌍 Live Application URL (HTTPS): {frontend_url}")
-    print(f"⚡ Live API Endpoint:            {api_url}")
-    print(f"📦 S3 Cache Bucket:              {cache_bucket}")
+    print("\\ ==================================================")
+    print(" DEPLOYMENT COMPLETE!")
+    print(" ==================================================")
+    print(f" Live Application URL (HTTPS): {frontend_url}")
+    print(f" Live API Endpoint:            {api_url}")
+    print(f" S3 Cache Bucket:              {cache_bucket}")
+    print(f" ⏰ HF Refresh:                Every 6 hours (EventBridge)")
+    print(f" 📅 Daily Backfill:            Every 24 hours (EventBridge)")
     print("==================================================\n")
 
 if __name__ == "__main__":

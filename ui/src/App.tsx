@@ -51,7 +51,9 @@ function MainApp() {
   const handlePaperClick = (paper: Paper) => setSelectedPaper(paper)
   const handleResearch = (paper: Paper) => {
     setSelectedPaper(null)
-    setResearchPaper(paper)
+    setResearchPaper(null)
+    setAgentAttachedPaper(paper)
+    setActiveTab('agent')
   }
   const handleDeepResearch = (paper: Paper) => {
     setSelectedPaper(null)
@@ -154,6 +156,7 @@ function MainApp() {
         <ResearchTab
           initialPaper={deepResearchPaper}
           onPaperClick={handlePaperClick}
+          onNavigateToProfile={() => setActiveTab('profile')}
         />
       )}
 

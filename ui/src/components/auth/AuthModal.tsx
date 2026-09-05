@@ -14,7 +14,7 @@ interface AuthModalProps {
 }
 
 export function AuthModal({ onClose, initialMode = 'login' }: AuthModalProps) {
-  const { login, signup, loginWithGoogle, configured } = useAuth()
+  const { login, signup, loginWithGoogle, loginAsGuest, configured } = useAuth()
   const [mode, setMode] = useState<'login' | 'signup'>(initialMode)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -23,6 +23,11 @@ export function AuthModal({ onClose, initialMode = 'login' }: AuthModalProps) {
   const [showWebViewHelp, setShowWebViewHelp] = useState(isInAppBrowser())
   const [copied, setCopied] = useState(false)
 
+  const handleGuestLogin = () => {
+    loginAsGuest()
+    onClose()
+  }
+
   if (!configured) {
     return (
       <div className="modal-overlay" onClick={onClose}>
@@ -30,8 +35,11 @@ export function AuthModal({ onClose, initialMode = 'login' }: AuthModalProps) {
           <button className="modal-close" onClick={onClose}>×</button>
           <h2 className="auth-modal-title">Authentication</h2>
           <p className="auth-modal-note">
-            Firebase is not configured. Add VITE_FIREBASE_* variables to your .env file.
+            Firebase is not configured in this environment. You can test locally using Guest Dev Mode!
           </p>
+          <button className="auth-google-btn" onClick={handleGuestLogin} style={{ background: '#954330', color: '#fff', marginTop: 16 }}>
+            ⚡ Continue as Guest (Local Dev Mode)
+          </button>
         </div>
       </div>
     )
@@ -152,6 +160,22 @@ export function AuthModal({ onClose, initialMode = 'login' }: AuthModalProps) {
           </svg>
           Continue with Google
         </button>
+
+        {/* Local Dev Guest Mode — bypasses Firebase authentication when running locally */}
+        {typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' || window.location.hostname.startsWith('192.168.')) && (
+          <button
+            className="auth-google-btn"
+            onClick={handleGuestLogin}
+            style={{
+              marginTop: 8,
+              background: 'var(--surface-container, #eeeeee)',
+              color: 'var(--text-primary, #1a1c1c)',
+              border: '1px solid var(--border, #e2e2e2)',
+            }}
+          >
+            <span style={{ marginRight: 6 }}>⚡</span> Continue as Guest (Local Dev Mode)
+          </button>
+        )}
 
         {/* WebView help — shown only AFTER Google sign-in fails */}
         {showWebViewHelp && (

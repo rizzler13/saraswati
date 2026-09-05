@@ -19,7 +19,7 @@ pip install fastapi "uvicorn[standard]" litellm langgraph langchain-core pymupdf
 
 # Run backend server in background
 echo "🟢 Starting Backend Server on http://localhost:8081..."
-python -m uvicorn research.server:app --host 0.0.0.0 --port 8081 > data/backend.log 2>&1 &
+research/.venv/bin/python -m uvicorn research.server:app --host 0.0.0.0 --port 8081 > data/backend.log 2>&1 &
 BACKEND_PID=$!
 
 # Install ui dependencies if needed

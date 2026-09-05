@@ -13,7 +13,17 @@ base_handler = Mangum(app)
 
 # AWS Lambda entrypoint handler
 def handler(event, context):
-    # Intercept custom background events
+    # Intercept custom background events (EventBridge Cron or Deep Dive Worker)
+    if isinstance(event, dict) and event.get("action") == "crawl_trending_papers":
+        import httpx
+        from research.sources.papers import get_trending_papers
+        async def _run_crawl():
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+                await get_trending_papers(client)
+        loop = asyncio.get_event_loop()
+        loop.run_until_complete(_run_crawl())
+        return {"status": "success", "message": "Successfully updated trending papers in database."}
+
     if isinstance(event, dict) and event.get("action") == "generate_deep_dive":
         paper_id = event["paper_id"]
         title = event["title"]

@@ -42,6 +42,7 @@ for key in [
         os.environ[key] = val
 
 from .core.config import ResearchConfig
+from .core.db import init_db
 from .core.llm import complete
 from .core.chunker import ChunkCache
 from .agents.orchestrator import handle_chat_query
@@ -103,6 +104,83 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+async def _periodic_hf_daily_refresh():
+    """Fetch fresh HuggingFace daily papers every 6 hours and upsert into DB.
+    
+    This is the lightweight, high-frequency loop that ensures the trending feed
+    always has today's HF Daily Papers. Each step is isolated so a single
+    failure (e.g. network blip, GitHub rate limit) cannot crash the pipeline.
+    """
+    while True:
+        try:
+            client = await get_client()
+            logger.info("⏰ HF Daily Refresh: Starting scheduled update...")
+
+            # Step 1: Fetch today's HF daily papers
+            from research.sources.papers import fetch_huggingface_daily, _refresh_papers_now
+            hf_papers = await fetch_huggingface_daily(client)
+            logger.info(f"⏰ HF Daily Refresh: Fetched {len(hf_papers)} papers from HuggingFace")
+
+            # Step 2: Run full refresh (HF + arXiv + field queries + GitHub stats + DB upsert)
+            await _refresh_papers_now(client)
+            logger.info(f"⏰ HF Daily Refresh: Full refresh complete at {datetime.now().isoformat()}")
+
+        except Exception as e:
+            logger.error(f"⏰ HF Daily Refresh error: {e}", exc_info=True)
+
+        # Wait 6 hours (21600 seconds)
+        await asyncio.sleep(21600)
+
+
+async def _daily_backfill_scheduler():
+    """Once per day, crawl the past 7 days of HF papers to catch anything missed.
+    
+    This acts as a safety net: even if the 6-hour refresh fails a few times
+    in a row, the daily backfill will re-sync the full week of papers.
+    """
+    # Wait 1 hour after startup before first backfill (let the fast refresh run first)
+    await asyncio.sleep(3600)
+
+    while True:
+        try:
+            client = await get_client()
+            logger.info("📅 Daily Backfill: Crawling past 7 days of HF daily papers...")
+
+            from research.sources.papers import crawl_huggingface_historical
+            from research.core.db import upsert_papers
+
+            historical = await crawl_huggingface_historical(client, days_back=7)
+            if historical:
+                upsert_papers([p.to_dict() for p in historical])
+                logger.info(f"📅 Daily Backfill: Upserted {len(historical)} historical HF papers at {datetime.now().isoformat()}")
+            else:
+                logger.warning("📅 Daily Backfill: No historical papers returned")
+
+        except Exception as e:
+            logger.error(f"📅 Daily Backfill error: {e}", exc_info=True)
+
+        # Wait 24 hours (86400 seconds)
+        await asyncio.sleep(86400)
+
+
+@app.on_event("startup")
+async def startup_event():
+    init_db()
+    if not IS_LAMBDA:
+        asyncio.create_task(_periodic_hf_daily_refresh())
+        asyncio.create_task(_daily_backfill_scheduler())
+        logger.info("🟢 Scheduled: HF Daily Refresh (every 6h) + Daily Backfill (every 24h)")
+
+
+@app.middleware("http")
+async def log_request_timing(request, call_next):
+    start_time = time.time()
+    response = await call_next(request)
+    duration = time.time() - start_time
+    logger.info(f"HTTP {request.method} {request.url.path} completed in {duration:.4f}s | Status: {response.status_code}")
+    response.headers["X-Process-Time"] = f"{duration:.4f}s"
+    return response
 
 
 # --- Request / Response Models ---
@@ -169,28 +247,64 @@ async def shutdown():
 #  PAPERS
 # ===================================================================
 
+_last_trending_refresh: float = 0.0
+_trending_memory_cache: dict[str, tuple[float, list[dict]]] = {}
+
+async def _async_trigger_refresh():
+    global _last_trending_refresh
+    now = time.time()
+    # Throttle background crawler to run at most once every 10 minutes (600s)
+    if now - _last_trending_refresh < 600.0:
+        return
+    _last_trending_refresh = now
+    try:
+        client = await get_client()
+        await get_trending_papers(client)
+        _trending_memory_cache.clear()
+    except Exception as e:
+        logger.warning(f"Background paper refresh failed: {e}")
+
+
 @app.get("/api/papers/trending")
 async def papers_trending(page: int = 1, limit: int = 50, category: Optional[str] = None):
-    """Get trending papers from HuggingFace + arXiv with SQL pagination."""
+    """Get trending papers from HuggingFace + arXiv with SQL pagination (Instant < 1ms response)."""
+    cache_key = f"{page}:{limit}:{category or ''}"
+    now = time.time()
+    
+    # Return from in-memory cache instantly (< 1ms) if fresh within 60s
+    if cache_key in _trending_memory_cache:
+        timestamp, cached_res = _trending_memory_cache[cache_key]
+        if now - timestamp < 60.0:
+            if not IS_LAMBDA:
+                asyncio.create_task(_async_trigger_refresh())
+            return cached_res
+
     from .core.db import query_trending_papers
-    client = await get_client()
     try:
         results = query_trending_papers(page=page, limit=limit, category=category)
-        if not results and page == 1:
-            logger.info("Database is empty on first page query. Refreshing...")
-            await get_trending_papers(client)
-            results = query_trending_papers(page=page, limit=limit, category=category)
-        else:
-            # Trigger background refresh asynchronously to keep DB up to date
-            asyncio.create_task(get_trending_papers(client))
+        if not results:
+            if category:
+                # Fallback to general trending papers if specific category has no SQL entries yet
+                results = query_trending_papers(page=page, limit=limit, category=None)
+            if not results and page == 1:
+                cached = load_cached_papers()
+                if cached:
+                    results = [p.to_dict() for p in cached[:limit]]
+        
+        # Populate in-memory cache
+        _trending_memory_cache[cache_key] = (now, results)
+
+        # Trigger background refresh asynchronously if 10-min window elapsed
+        if not IS_LAMBDA:
+            asyncio.create_task(_async_trigger_refresh())
+
         return results
     except Exception as e:
         logger.error(f"Trending papers failed: {e}")
-        if page == 1:
-            cached = load_cached_papers()
-            if cached:
-                return [p.to_dict() for p in cached[:limit]]
-        raise HTTPException(status_code=500, detail=str(e))
+        cached = load_cached_papers()
+        if cached:
+            return [p.to_dict() for p in cached[:limit]]
+        return []
 
 
 @app.get("/api/papers/search")
@@ -298,7 +412,7 @@ async def generate_thumbnail_task(paper_id: str, thumb_path: Path, s3_bucket: Op
         return
 
     logger.info(f"Asynchronously downloading PDF and generating thumbnail for {paper_id}...")
-    pdf_url = f"https://export.arxiv.org/pdf/{paper_id}"
+    pdf_url = f"https://arxiv.org/pdf/{paper_id}.pdf"
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
@@ -421,6 +535,50 @@ async def research(req: ResearchRequest):
     except Exception as e:
         logger.error(f"Research query failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/research/stream")
+async def research_stream(req: ResearchRequest):
+    """Stream token-by-token chat response using Server-Sent Events (SSE)."""
+    if not req.query.strip():
+        raise HTTPException(status_code=400, detail="Query is required")
+
+    from fastapi.responses import StreamingResponse
+    from research.agents.specialized import classify_query, chat_agent_stream
+
+    context_parts = []
+    if req.paper_title:
+        context_parts.append(f"PAPER TITLE: {req.paper_title}")
+    if req.paper_abstract:
+        context_parts.append(f"ABSTRACT: {req.paper_abstract}")
+    context = "\n\n".join(context_parts) if context_parts else "No paper context provided."
+
+    agent_type = classify_query(req.query)
+    agent_configs = {
+        "summary": config.summary_agent,
+        "math": config.math_agent,
+        "visualization": config.viz_agent,
+        "critique": config.critique_agent,
+    }
+    agent_config = agent_configs.get(agent_type, config.summary_agent)
+
+    async def token_generator():
+        yield f"data: {json.dumps({'type': 'start', 'agent': agent_type})}\n\n"
+        try:
+            async for token in chat_agent_stream(
+                query=req.query,
+                context=context,
+                config=agent_config,
+                history=req.history,
+                agent_type=agent_type,
+            ):
+                yield f"data: {json.dumps({'type': 'token', 'token': token})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+        except Exception as e:
+            logger.error(f"Chat streaming failed: {e}")
+            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+
+    return StreamingResponse(token_generator(), media_type="text/event-stream")
 
 
 # ===================================================================
@@ -590,6 +748,108 @@ async def deep_dive_generate(req: DeepDiveRequest, background_tasks: BackgroundT
     }
 
 
+@app.get("/api/deep-dive/stream")
+async def deep_dive_stream(paper_id: str):
+    """Generate and stream deep-dive article progress via Server-Sent Events."""
+    from fastapi.responses import StreamingResponse
+    paper_id = paper_id.strip()
+    if not paper_id:
+        raise HTTPException(status_code=400, detail="paper_id is required")
+
+    # Fetch paper details from DB or arXiv API
+    paper = None
+    try:
+        from research.core.db import get_connection, get_cursor, get_placeholder
+        conn = get_connection()
+        cursor = get_cursor(conn)
+        query = "SELECT * FROM papers WHERE id = ?"
+        cursor.execute(get_placeholder(query), (paper_id,))
+        row = cursor.fetchone()
+        conn.close()
+        if row:
+            paper = dict(row)
+            try:
+                paper["authors"] = json.loads(paper["authors"])
+            except Exception:
+                paper["authors"] = []
+            try:
+                paper["tags"] = json.loads(paper["tags"])
+            except Exception:
+                paper["tags"] = []
+    except Exception as e:
+        logger.warning(f"Error querying DB for paper {paper_id}: {e}")
+
+    if not paper:
+        try:
+            client = await get_client()
+            from research.sources.papers import search_arxiv
+            arxiv_results = await search_arxiv(client, paper_id)
+            if arxiv_results:
+                paper = arxiv_results[0].to_dict()
+        except Exception as e:
+            logger.warning(f"Error fetching from arXiv for {paper_id}: {e}")
+
+    if not paper:
+        # Construct fallback paper dict with just the ID
+        paper = {
+            "id": paper_id,
+            "title": f"Paper {paper_id}",
+            "abstract": "",
+            "authors": [],
+            "date": "",
+            "tags": [],
+        }
+
+    async def event_generator():
+        queue = asyncio.Queue()
+
+        async def progress_cb(status: str, metadata: Optional[dict] = None):
+            payload = {"type": "progress", "status": status}
+            if metadata:
+                payload["metadata"] = metadata
+            await queue.put(payload)
+
+        async def run_gen():
+            client = await get_client()
+            try:
+                result = await generate_deep_dive(
+                    paper_id=paper_id,
+                    paper_title=paper.get("title", ""),
+                    paper_abstract=paper.get("abstract", ""),
+                    paper_authors=paper.get("authors", []),
+                    paper_date=paper.get("date", ""),
+                    paper_tags=paper.get("tags", []),
+                    config=config,
+                    client=client,
+                    cache=dd_cache,
+                    chunk_cache=chunk_cache,
+                    progress_callback=progress_cb,
+                )
+                await queue.put({"type": "result", "data": result.to_dict()})
+            except Exception as e:
+                logger.error(f"SSE Deep dive generation task failed for {paper_id}: {e}")
+                await queue.put({"type": "error", "message": str(e)})
+            finally:
+                await queue.put(None)
+
+        task = asyncio.create_task(run_gen())
+
+        try:
+            while True:
+                event = await queue.get()
+                if event is None:
+                    break
+                yield f"data: {json.dumps(event)}\n\n"
+        except asyncio.CancelledError:
+            logger.info(f"SSE connection for {paper_id} cancelled by client.")
+            raise
+        except Exception as e:
+            logger.error(f"Error in SSE generator for {paper_id}: {e}")
+            raise
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
 @app.get("/api/deep-dive/available")
 async def deep_dive_available():
     """List all available pre-generated deep dives."""
@@ -731,6 +991,25 @@ async def trigger_crawl(x_admin_token: Optional[str] = Header(None)):
     except Exception as e:
         logger.error(f"Manual papers crawl failed: {e}")
         return {"status": "failed", "error": str(e)}
+
+
+@app.post("/api/admin/clear_cache")
+async def clear_local_cache():
+    """Clear all local disk caches (deep dives, PDF text, thumbnails, and chunk summaries)."""
+    try:
+        import shutil
+        if CACHE_DIR.exists():
+            for item in CACHE_DIR.iterdir():
+                if item.is_dir():
+                    shutil.rmtree(item)
+                    item.mkdir(parents=True, exist_ok=True)
+                elif item.is_file():
+                    item.unlink()
+        logger.info("Successfully cleared all local cache directories.")
+        return {"status": "success", "message": "Local disk cache cleared successfully"}
+    except Exception as e:
+        logger.error(f"Failed to clear local cache: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/health")
 async def health():

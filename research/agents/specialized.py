@@ -95,6 +95,7 @@ def classify_query(query: str) -> str:
 
 SUMMARY_SYSTEM = """You are a research scientist writing a detailed analysis of an academic paper.
 Write in clear, accessible prose. Use markdown for formatting.
+STRICT ACADEMIC STANDARD: DO NOT use emojis anywhere in your response (no emojis in headings, bullet points, text, or diagrams). Maintain a formal, publication-quality scholarly tone.
 Include:
 - Key contributions and novelty
 - Methodology overview
@@ -102,10 +103,11 @@ Include:
 - Practical implications
 
 Use LaTeX notation for any math: $inline$ or $$display$$.
-Use ```mermaid blocks for diagrams when helpful.
+Use ```mermaid blocks for diagrams when helpful (flowchart TD or flowchart LR only, no emojis in node labels).
 Be thorough but readable. Target an audience of ML practitioners."""
 
 MATH_SYSTEM = """You are a mathematics expert analyzing the mathematical foundations of a research paper.
+STRICT ACADEMIC STANDARD: DO NOT use emojis anywhere in your response. Maintain a rigorous mathematical and academic tone.
 Focus on:
 - Core equations and their derivations
 - Mathematical notation explained clearly
@@ -117,13 +119,15 @@ When explaining symbols, list each one with its meaning.
 Make complex math accessible to graduate students."""
 
 VIZ_SYSTEM = """You are a technical writer creating visual explanations of research.
+STRICT ACADEMIC STANDARD: DO NOT use emojis anywhere in your response or within diagrams (e.g. no emojis inside Mermaid node labels or titles).
 When asked about architecture or pipelines, create Mermaid diagrams.
 Use ```mermaid code blocks for diagrams.
-Supported diagram types: flowchart, sequenceDiagram, classDiagram, stateDiagram.
+Supported diagram types: flowchart TD, flowchart LR, sequenceDiagram. ALWAYS wrap node labels in double quotes. Do NOT use mindmap.
 Also describe components in clear prose alongside diagrams.
 Use LaTeX for any math: $inline$ or $$display$$."""
 
 CRITIQUE_SYSTEM = """You are a senior researcher providing critical analysis of a paper.
+STRICT ACADEMIC STANDARD: DO NOT use emojis anywhere in your response. Maintain a formal, peer-review academic tone.
 Address:
 - Strengths and weaknesses
 - Experimental validity
@@ -178,9 +182,10 @@ async def chat_agent(
     for model in models:
         try:
             response = await complete(model=model, messages=messages, max_tokens=4096)
+            cleaned_response = re.sub(r'<think>[\s\S]*?</think>', '', response, flags=re.IGNORECASE).strip()
             return AgentResult(
                 agent=agent_type,
-                content=response,
+                content=cleaned_response or response,
                 sources=[model],
             )
         except Exception as e:
@@ -191,11 +196,44 @@ async def chat_agent(
     raise last_error or Exception("All models failed")
 
 
+async def chat_agent_stream(
+    query: str,
+    context: str,
+    config: ProviderConfig,
+    history: list[dict] = None,
+    agent_type: str = "summary",
+):
+    """Run a chat agent with token streaming."""
+    from ..core.llm import complete_stream
+    system_prompt = AGENT_MAP.get(agent_type, SUMMARY_SYSTEM)
+    messages = [{"role": "system", "content": system_prompt + "\n\n" + context}]
+    if history:
+        for msg in history[-6:]:
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": query})
+
+    async for token in complete_stream(
+        model=config.model,
+        messages=messages,
+        fallback=config.fallback,
+        emergency=config.emergency,
+        temperature=config.temperature or 0.3,
+        max_tokens=4096,
+    ):
+        yield token
+
+
 # === DEEP DIVE AGENT (structured output) ===
 
 DEEP_DIVE_SYSTEM = """You are a senior research scientist writing a thorough investigation of a paper for a top-tier AI research blog.
 Your tone is that of a curious, skeptical, brilliant researcher who genuinely wants to understand every detail.
 NOT a summarizer. NOT a generic blogger. You are INVESTIGATING this paper like a detective.
+
+CRITICAL: Do NOT output <think> blocks or conversational preamble. Output ONLY valid JSON starting immediately with '{'.
+CRITICAL: You MUST output ALL 6 chapters in the "chapters" array (numbers "01", "02", "03", "04", "05", "06"). DO NOT stop after 1 chapter. Every deep dive MUST contain all 6 chapters.
 
 You MUST output VALID JSON with this exact structure:
 
@@ -209,19 +247,55 @@ You MUST output VALID JSON with this exact structure:
       "content": [
         {"type": "prose", "text": "Deep analysis paragraph..."},
         {"type": "pullquote", "text": "A striking insight from the paper"},
-        {"type": "callout", "label": "KEY INSIGHT", "title": "Why This Matters", "paragraphs": ["Explain significance", "Connect to broader field"]},
-        {"type": "equation", "title": "Core Loss Function", "latex": "\\\\mathcal{L} = ...", "symbols": [{"symbol": "\\\\mathcal{L}", "meaning": "Total loss"}], "intuition": "In plain English, this measures..."},
-        {"type": "comparison", "left_label": "Traditional Approach", "left_content": "How it was done before", "right_label": "This Paper's Approach", "right_content": "What's different and why"},
+        {"type": "callout", "label": "KEY INSIGHT", "title": "Why This Matters", "paragraphs": ["Explain significance", "Connect to broader field"]}
+      ]
+    },
+    {
+      "number": "02",
+      "title": "How Does This Differ From Prior Art?",
+      "lede": "Analysis of key differences...",
+      "content": [
+        {"type": "comparison", "left_label": "Traditional Approach", "left_content": "How it was done before", "right_label": "This Paper's Approach", "right_content": "What's different and why"}
+      ]
+    },
+    {
+      "number": "03",
+      "title": "Show Me The Math",
+      "lede": "Derivation and equation breakdown...",
+      "content": [
+        {"type": "equation", "title": "Core Loss Function", "latex": "\\\\mathcal{L} = ...", "symbols": [{"symbol": "\\\\mathcal{L}", "meaning": "Total loss"}], "intuition": "In plain English, this measures..."}
+      ]
+    },
+    {
+      "number": "04",
+      "title": "The Architecture: How It Actually Works",
+      "lede": "System design and workflow...",
+      "content": [
         {"type": "steps", "items": [{"number": "01", "title": "Step Name", "description": "What happens and why"}]},
-        {"type": "benchmark", "title": "Key Results", "model_a_name": "This Paper", "model_b_name": "Previous SOTA", "rows": [{"task": "Task", "model_a": "95.2", "model_a_pct": 95, "model_b": "89.1", "model_b_pct": 89, "status": "SOTA"}]},
-        {"type": "mermaid", "title": "Architecture Overview", "code": "flowchart LR\\n    subgraph InputPrep [Input Preparation]\\n        A[Input Tokens] --> B[Embedding Layer]\\n        B --> C[LayerNorm]\\n    end\\n    subgraph Attn [Multi-Head Attention]\\n        C --> D[QKV Projection]\\n        D --> E[Scaled Dot-Product]\\n        E --> F[Attention Maps]\\n        F --> G[O Projection]\\n    end\\n    subgraph MoE [MoE Routing & Experts]\\n        G --> H[Gate Router]\\n        H --> I{Top-K Routing}\\n        I -->|Expert 1| J[Shared Expert]\\n        I -->|Expert 2| K[Active Expert 1]\\n        I -->|Expert 3| L[Active Expert 2]\\n        J & K & L --> M[Expert Accumulation]\\n    end\\n    M --> N[Residual Connection]\\n    N --> O[Output Projection]"}
+        {"type": "mermaid", "title": "Architecture Overview", "code": "flowchart LR\\n    A[Input] --> B[Encoder]\\n    B --> C[Decoder]"}
+      ]
+    },
+    {
+      "number": "05",
+      "title": "Do The Experiments Hold Up?",
+      "lede": "Empirical evidence evaluation...",
+      "content": [
+        {"type": "benchmark", "title": "Key Results", "model_a_name": "This Paper", "model_b_name": "Previous SOTA", "rows": [{"task": "Task", "model_a": "95.2", "model_a_pct": 95, "model_b": "89.1", "model_b_pct": 89, "status": "SOTA"}]}
+      ]
+    },
+    {
+      "number": "06",
+      "title": "What Are The Implications?",
+      "lede": "Broader impact and future directions...",
+      "content": [
+        {"type": "prose", "text": "Discussion of limitations, future work, and industry impact..."}
       ]
     }
   ],
   "figure_explanations": [
     {
-      "title": "Figure 1: Descriptive Title (e.g. 'AntiSD Pipeline and Teacher Bias Overview' or 'Loss Convergence Comparison')",
-      "explanation": "Extremely concise high-signal summary (max 15-20 words) of what this visual represents."
+      "title": "Figure 1: Descriptive Title",
+      "explanation": "Extremely concise high-signal summary of what this visual represents."
     }
   ]
 }
@@ -246,34 +320,32 @@ RULES:
 - Be specific. "The model achieves 95.2% accuracy on ImageNet" NOT "the model performs well"
 - Ask probing questions in the prose. "But wait — does this hold up when...?"
 - Citations must reference real papers mentioned in the text
-- For the `mermaid` block type, construct highly detailed, comprehensive, and technically granular architecture flowcharts mapping out the complete pipeline. Do NOT output simple linear flows of 3-4 nodes. Instead, map out the detailed internal sub-components, layers, routing mechanisms, routing layers, gates, query/key/value projections, attention heads, feed-forward pathways, layer normalizations, residual connections, and specific tensor shapes/dimensions where possible. Group them using nested subgraphs (e.g. "Input Prep", "Attention Mechanism", "MoE Routing & Experts", "Output Layer") to keep it extremely clean yet highly technical and information-dense. Intelligently choose the layout direction: use `flowchart LR` for sequential pipelines to space them horizontally, or `flowchart TD` for hierarchical structures.
+- STRICT ACADEMIC STANDARD: DO NOT use emojis anywhere in your output (neither in headings, paragraphs, bullet points, callout boxes, tables, nor inside Mermaid diagram node labels or titles). Saraswati is a serious research and academic workspace; emojis diminish the dignity and scientific rigor of the scholarship.
+- For the `mermaid` block type: ALWAYS use `flowchart TD` or `flowchart LR`. Do NOT use `mindmap` or other experimental diagram types. Do NOT put emojis in node labels. Wrap all node label strings in double quotes. Construct highly detailed, comprehensive, and technically granular architecture flowcharts mapping out the complete pipeline. Do NOT output simple linear flows of 3-4 nodes. Instead, map out the detailed internal sub-components, layers, routing mechanisms, routing layers, gates, query/key/value projections, attention heads, feed-forward pathways, layer normalizations, residual connections, and specific tensor shapes/dimensions where possible. Group them using nested subgraphs (e.g. "Input Prep", "Attention Mechanism", "MoE Routing & Experts", "Output Layer") to keep it extremely clean yet highly technical and information-dense.
 - In the 'figure_explanations' array, write a definitive, descriptive, and context-informed title for the 'title' field of each figure (e.g. 'Training loss curves under different gating parameters' instead of generic titles). Do NOT use 'Short name' or any generic placeholder. Extracted figure explanations must be extremely short, summarized captions (maximum 15-20 words).
 - The "figure_explanations" array must contain exactly the number of items specified in the EXTRACTED FIGURES INFO user prompt section.
 - Output ONLY valid JSON, no markdown wrapping, no text before or after the JSON"""
 
 
-async def generate_deep_dive_content(
+def _build_deep_dive_messages(
+    model: str,
     paper_title: str,
     paper_abstract: str,
     paper_authors: list[str],
     paper_tags: list[str],
     full_text: str,
-    config: ProviderConfig,
-    fig_pages: list[int] = None,
-    paper_digest: str = None,
-) -> dict:
-    """Generate structured deep-dive content for a paper.
-
-    If `paper_digest` is provided (from the chunking pipeline), it replaces
-    the raw `full_text` in the prompt — cutting tokens by ~60-70%.
-    """
-    # Use the chunked digest if available, otherwise fall back to truncated text
+    fig_pages: Optional[list[int]] = None,
+    paper_digest: Optional[str] = None,
+) -> tuple[list[dict], int]:
+    # Cap at 4,500 characters (~1.1k tokens) to stay strictly under Groq free-tier 14k TPM limit
+    limit = 4500
+    
     if paper_digest:
-        paper_body = paper_digest
-        logger.info(f"Using paper digest ({len(paper_digest)} chars) instead of raw text")
+        paper_body = paper_digest[:limit]
+        logger.info(f"Model {model}: using {'truncated ' if len(paper_digest) > limit else ''}digest ({len(paper_body)} chars)")
     else:
-        paper_body = f"FULL PAPER TEXT:\n{full_text[:12000]}"
-        logger.info(f"No digest available, using truncated text ({min(len(full_text), 12000)} chars)")
+        paper_body = f"FULL PAPER TEXT:\n{full_text[:limit]}"
+        logger.info(f"Model {model}: using raw paper text ({len(paper_body)} chars)")
 
     context = f"""PAPER TITLE: {paper_title}
 AUTHORS: {', '.join(paper_authors[:5])}
@@ -296,125 +368,56 @@ ABSTRACT:
         {"role": "system", "content": DEEP_DIVE_SYSTEM},
         {"role": "user", "content": f"Investigate this paper in depth. Extract real equations, real numbers, real method names. Write a research-scientist-level deep dive:\n\n{context}"},
     ]
+    
+    max_tokens = 4096
+    return messages, max_tokens
 
+
+async def generate_deep_dive_content(
+    paper_title: str,
+    paper_abstract: str,
+    paper_authors: list[str],
+    paper_tags: list[str],
+    full_text: str,
+    config: ProviderConfig,
+    fig_pages: list[int] = None,
+    paper_digest: str = None,
+) -> dict:
+    """Generate structured deep-dive content for a paper.
+
+    Dynamically adjusts prompt length and output tokens depending on whether
+    the destination model is subject to tight rate limits (e.g. Groq's 12K TPM limit).
+    """
     import asyncio
-    import os as _os
-
-    # Check if primary is Cerebras. If so, run models in parallel with DIFFERENT keys!
-    has_cerebras_primary = config.model.startswith("cerebras/")
-
-    if has_cerebras_primary:
-        cerebras_primary_key = _os.getenv("CEREBRAS_API_KEY")
-        cerebras_alt_key = _os.getenv("CEREBRAS_ALT_API_KEY")
-
-        cerebras_models = ["cerebras/gpt-oss-120b", "cerebras/zai-glm-4.7"]
-        # Assign different keys to each parallel call to avoid rate-limiting
-        cerebras_keys = [cerebras_primary_key, cerebras_alt_key or cerebras_primary_key]
-
-        logger.info(
-            f"Cerebras is primary. Launching parallel calls with "
-            f"{'DIFFERENT' if cerebras_alt_key else 'SAME'} API keys..."
-        )
-
-        async def run_one(model_name: str, api_key: str):
-            try:
-                response = await complete(
-                    model=model_name,
-                    messages=messages,
-                    max_tokens=8192,
-                    api_key=api_key,
-                )
-                parsed = _extract_json(response)
-                return model_name, parsed
-            except Exception as e:
-                logger.error(f"Parallel Cerebras model {model_name} failed: {e}")
-                return model_name, None
-
-        results = await asyncio.gather(
-            *(run_one(m, k) for m, k in zip(cerebras_models, cerebras_keys))
-        )
-
-        # Extract the successful JSON structures
-        parsed_results = [r[1] for r in results if r[1]]
-
-        if parsed_results:
-            # If both succeeded, merge them!
-            if len(parsed_results) == 2:
-                logger.info("Both parallel Cerebras models succeeded. Merging chapters to double substance.")
-                merged = parsed_results[0].copy()
-
-                # Merge chapters and renumber (pairing by index)
-                chapters1 = merged.get("chapters", [])
-                chapters2 = parsed_results[1].get("chapters", [])
-
-                all_chapters = []
-                max_chaps = max(len(chapters1), len(chapters2))
-                for idx in range(max_chaps):
-                    if idx < len(chapters1) and idx < len(chapters2):
-                        chap1 = chapters1[idx]
-                        chap2 = chapters2[idx]
-
-                        # Merge content blocks from both chapters
-                        content1 = chap1.get("content", []) or []
-                        content2 = chap2.get("content", []) or []
-
-                        # Concatenate content blocks
-                        merged_content = content1 + content2
-
-                        merged_chap = chap1.copy()
-                        merged_chap["content"] = merged_content
-                        # Rename title/lede if needed (prefer non-empty)
-                        if not merged_chap.get("lede") and chap2.get("lede"):
-                            merged_chap["lede"] = chap2["lede"]
-
-                        # Ensure correct number format
-                        merged_chap["number"] = f"{idx+1:02d}"
-                        all_chapters.append(merged_chap)
-                    elif idx < len(chapters1):
-                        chap = chapters1[idx].copy()
-                        chap["number"] = f"{idx+1:02d}"
-                        all_chapters.append(chap)
-                    else:
-                        chap = chapters2[idx].copy()
-                        chap["number"] = f"{idx+1:02d}"
-                        all_chapters.append(chap)
-
-                merged["chapters"] = all_chapters
-
-                # Merge figure explanations
-                figs1 = merged.get("figure_explanations", [])
-                figs2 = parsed_results[1].get("figure_explanations", [])
-                if len(figs1) >= len(figs2):
-                    merged["figure_explanations"] = figs1
-                else:
-                    merged["figure_explanations"] = figs2
-
-                return merged
-            else:
-                logger.info("Only one parallel Cerebras model succeeded. Returning single response.")
-                return parsed_results[0]
-
-        logger.warning("Parallel Cerebras calls failed. Falling back to OpenRouter/Groq...")
-
-    # Fallback/Emergency sequential path for non-Cerebras or when parallel Cerebras failed
+    # Build sequential fallback models list (only verified active models)
     fallback_models = []
-    if not has_cerebras_primary:
-        fallback_models = [config.model]
-        if config.fallback:
-            fallback_models.append(config.fallback)
-        if config.emergency:
-            fallback_models.append(config.emergency)
-    else:
-        # Filter out cerebras since we tried them
-        if config.fallback and not config.fallback.startswith("cerebras/"):
-            fallback_models.append(config.fallback)
-        if config.emergency and not config.emergency.startswith("cerebras/"):
-            fallback_models.append(config.emergency)
+    for m in [config.model, config.fallback, config.emergency]:
+        if m and m not in fallback_models and "llama-3.3" not in m and "qwen3.6" not in m:
+            fallback_models.append(m)
+
+    for default_fb in ["groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b", "openrouter/openrouter/free"]:
+        if default_fb not in fallback_models:
+            fallback_models.append(default_fb)
 
     last_error = None
     for model in fallback_models:
         try:
-            response = await complete(model=model, messages=messages, max_tokens=8192)
+            model_messages, max_tokens = _build_deep_dive_messages(
+                model=model,
+                paper_title=paper_title,
+                paper_abstract=paper_abstract,
+                paper_authors=paper_authors,
+                paper_tags=paper_tags,
+                full_text=full_text,
+                fig_pages=fig_pages,
+                paper_digest=paper_digest,
+            )
+            response = await complete(
+                model=model,
+                messages=model_messages,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"},
+            )
             parsed = _extract_json(response)
             if parsed:
                 return parsed
@@ -428,28 +431,45 @@ ABSTRACT:
 
 
 def _extract_json(text: str) -> Optional[dict]:
-    """Extract JSON from a model response, handling markdown wrappers."""
-    # Try direct parse
+    """Extract JSON from a model response, handling thinking blocks, markdown wrappers, and trailing commas."""
+    if not text:
+        return None
+
+    # Strip reasoning/thinking tags (e.g. <think>...</think>)
+    cleaned_text = re.sub(r'<think>[\s\S]*?</think>', '', text, flags=re.IGNORECASE).strip()
+
+    # 1. Try direct parse on cleaned text
     try:
-        return json.loads(text)
+        return json.loads(cleaned_text)
     except json.JSONDecodeError:
         pass
 
-    # Try extracting from ```json ... ```
-    json_match = re.search(r'```(?:json)?\s*\n?(.*?)\n?```', text, re.DOTALL)
+    # 2. Try extracting from ```json ... ``` code blocks
+    json_match = re.search(r'```(?:json)?\s*\n?(.*?)\n?```', cleaned_text, re.DOTALL)
     if json_match:
+        raw_json = json_match.group(1).strip()
         try:
-            return json.loads(json_match.group(1))
+            return json.loads(raw_json)
         except json.JSONDecodeError:
-            pass
+            # Try removing trailing commas before closing braces/brackets
+            fixed_json = re.sub(r',\s*([\}\]])', r'\1', raw_json)
+            try:
+                return json.loads(fixed_json)
+            except json.JSONDecodeError:
+                pass
 
-    # Try finding first { to last }
-    first_brace = text.find('{')
-    last_brace = text.rfind('}')
-    if first_brace != -1 and last_brace != -1:
+    # 3. Try finding first { to last }
+    first_brace = cleaned_text.find('{')
+    last_brace = cleaned_text.rfind('}')
+    if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
+        raw_json = cleaned_text[first_brace:last_brace + 1].strip()
         try:
-            return json.loads(text[first_brace:last_brace + 1])
+            return json.loads(raw_json)
         except json.JSONDecodeError:
-            pass
+            fixed_json = re.sub(r',\s*([\}\]])', r'\1', raw_json)
+            try:
+                return json.loads(fixed_json)
+            except json.JSONDecodeError:
+                pass
 
     return None

@@ -70,44 +70,96 @@ class DeepDiveCache:
         if not self.s3:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
 
+    def _candidate_keys(self, paper_id: str) -> list[str]:
+        raw = str(paper_id).strip()
+        candidates = [
+            raw.replace("/", "_").replace(".", "_") + ".json",
+            raw.replace("/", "_") + ".json",
+            raw + ".json",
+        ]
+        import re
+        no_v = re.sub(r'v\d+$', '', raw)
+        if no_v != raw:
+            candidates.append(no_v.replace("/", "_").replace(".", "_") + ".json")
+            candidates.append(no_v.replace("/", "_") + ".json")
+        seen = set()
+        return [k for k in candidates if not (k in seen or seen.add(k))]
+
     def _key(self, paper_id: str) -> str:
         return paper_id.replace("/", "_").replace(".", "_") + ".json"
 
     def get(self, paper_id: str) -> Optional[DeepDiveResult]:
-        key_name = self._key(paper_id)
+        from dataclasses import fields
+        valid_keys = {f.name for f in fields(DeepDiveResult)}
+        candidate_keys = self._candidate_keys(paper_id)
+
+        # 1. Try S3 candidate keys
         if self.s3:
-            try:
-                s3_key = f"deep_dives/{key_name}"
-                resp = self.s3.get_object(Bucket=self.bucket_name, Key=s3_key)
-                data = json.loads(resp["Body"].read().decode("utf-8"))
-                age = time.time() - data.get("generated_at", 0)
-                if age < self.ttl:
-                    from dataclasses import fields
-                    valid_keys = {f.name for f in fields(DeepDiveResult)}
+            for key_name in candidate_keys:
+                try:
+                    s3_key = f"deep_dives/{key_name}"
+                    resp = self.s3.get_object(Bucket=self.bucket_name, Key=s3_key)
+                    data = json.loads(resp["Body"].read().decode("utf-8"))
                     filtered_data = {k: v for k, v in data.items() if k in valid_keys}
                     return DeepDiveResult(**filtered_data)
-            except Exception as e:
-                # Check for NoSuchKey in a safe way without needing botocore imports at top level
-                if "NoSuchKey" not in str(type(e)) and "404" not in str(e):
-                    logger.warning(f"S3 cache read failed for {paper_id}: {e}")
-        else:
+                except Exception as e:
+                    if "NoSuchKey" not in str(type(e)) and "404" not in str(e):
+                        logger.warning(f"S3 cache read failed for {paper_id} ({key_name}): {e}")
+                    continue
+
+        # 2. Always check local disk cache as fallback
+        for key_name in candidate_keys:
             path = self.cache_dir / key_name
             if path.exists():
                 try:
                     data = json.loads(path.read_text())
-                    age = time.time() - data.get("generated_at", 0)
-                    if age < self.ttl:
-                        from dataclasses import fields
-                        valid_keys = {f.name for f in fields(DeepDiveResult)}
-                        filtered_data = {k: v for k, v in data.items() if k in valid_keys}
-                        return DeepDiveResult(**filtered_data)
+                    filtered_data = {k: v for k, v in data.items() if k in valid_keys}
+                    return DeepDiveResult(**filtered_data)
                 except Exception as e:
-                    logger.warning(f"Disk cache read failed for {paper_id}: {e}")
+                    logger.warning(f"Disk cache read failed for {paper_id} ({key_name}): {e}")
+                    continue
+
         return None
+
+    def _evict_old_cache(self, max_bytes: int = 50 * 1024 * 1024):
+        """Cap local disk cache directory at max_bytes (default 50 MB) using LRU eviction."""
+        try:
+            if not self.cache_dir.exists():
+                return
+            files = [p for p in self.cache_dir.glob("*.json") if p.is_file()]
+            total_size = sum(p.stat().st_size for p in files)
+            if total_size <= max_bytes:
+                return
+
+            files.sort(key=lambda p: p.stat().st_mtime)
+            for p in files:
+                if total_size <= max_bytes * 0.7:
+                    break
+                try:
+                    sz = p.stat().st_size
+                    p.unlink()
+                    total_size -= sz
+                    logger.info(f"Evicted old deep dive cache file {p.name} ({sz} bytes)")
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.warning(f"Cache eviction failed: {e}")
 
     def put(self, result: DeepDiveResult):
         key_name = self._key(result.paper_id)
         data_str = json.dumps(result.to_dict(), indent=2)
+        
+        # Always save to local disk cache first
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self._evict_old_cache()
+            path = self.cache_dir / key_name
+            path.write_text(data_str)
+            logger.info(f"Successfully cached {result.paper_id} to local disk.")
+        except Exception as e:
+            logger.warning(f"Disk cache write failed for {result.paper_id}: {e}")
+
+        # Also save to S3 if configured
         if self.s3:
             try:
                 s3_key = f"deep_dives/{key_name}"
@@ -120,15 +172,43 @@ class DeepDiveCache:
                 logger.info(f"Successfully cached {result.paper_id} to S3.")
             except Exception as e:
                 logger.warning(f"S3 cache write failed for {result.paper_id}: {e}")
-        else:
-            path = self.cache_dir / key_name
-            try:
-                path.write_text(data_str)
-            except Exception as e:
-                logger.warning(f"Disk cache write failed for {result.paper_id}: {e}")
+
+        # Also index in database for sub-20ms instant listings
+        try:
+            from ..core.db import upsert_deep_dive_index
+            snippet = (result.abstract or "")[:300]
+            if not snippet and result.chapters:
+                first_ch = result.chapters[0]
+                snippet = (first_ch.get("lede") or "")[:300]
+            word_count = sum(len(str(c.get("content", ""))) for c in result.chapters) // 5
+            read_time = max(3, min(25, word_count // 200))
+            upsert_deep_dive_index({
+                "paper_id": result.paper_id,
+                "title": result.title,
+                "category": result.tags[0] if result.tags else "General",
+                "tags": result.tags,
+                "generated_at": result.generated_at or time.time(),
+                "status": result.status or "complete",
+                "reading_time_min": read_time,
+                "summary_snippet": snippet
+            })
+        except Exception as e:
+            logger.warning(f"Failed to upsert deep dive index in db: {e}")
 
     def list_available(self) -> list[dict]:
+        # 1. Fast path: query database index (instant < 20ms)
+        try:
+            from ..core.db import get_deep_dives_index, upsert_deep_dive_index
+            db_results = get_deep_dives_index(limit=150)
+            if db_results and len(db_results) > 0:
+                return db_results
+        except Exception as e:
+            logger.warning(f"Database deep dive index query failed: {e}")
+
+        seen_ids = set()
         results = []
+
+        # 2. Backfill path: gather from S3 once and seed database index
         if self.s3:
             try:
                 resp = self.s3.list_objects_v2(Bucket=self.bucket_name, Prefix="deep_dives/")
@@ -139,28 +219,56 @@ class DeepDiveCache:
                     try:
                         get_resp = self.s3.get_object(Bucket=self.bucket_name, Key=key)
                         data = json.loads(get_resp["Body"].read().decode("utf-8"))
-                        results.append({
-                            "paper_id": data.get("paper_id", ""),
-                            "title": data.get("title", ""),
-                            "generated_at": data.get("generated_at", 0),
-                            "status": data.get("status", ""),
-                        })
+                        pid = data.get("paper_id", "")
+                        if pid and pid not in seen_ids:
+                            seen_ids.add(pid)
+                            item = {
+                                "paper_id": pid,
+                                "title": data.get("title", ""),
+                                "category": data.get("tags", ["General"])[0] if data.get("tags") else "General",
+                                "tags": data.get("tags", []),
+                                "generated_at": data.get("generated_at", 0),
+                                "status": data.get("status", "complete"),
+                                "reading_time_min": 6,
+                                "summary_snippet": (data.get("abstract") or "")[:300],
+                            }
+                            results.append(item)
+                            # Seed DB index for future fast queries
+                            try:
+                                upsert_deep_dive_index(item)
+                            except Exception:
+                                pass
                     except Exception:
                         continue
             except Exception as e:
                 logger.warning(f"S3 list objects failed: {e}")
-        else:
+
+        # 3. Gather from local disk cache
+        if self.cache_dir.exists():
             for path in self.cache_dir.glob("*.json"):
                 try:
                     data = json.loads(path.read_text())
-                    results.append({
-                        "paper_id": data.get("paper_id", ""),
-                        "title": data.get("title", ""),
-                        "generated_at": data.get("generated_at", 0),
-                        "status": data.get("status", ""),
-                    })
+                    pid = data.get("paper_id", "")
+                    if pid and pid not in seen_ids:
+                        seen_ids.add(pid)
+                        item = {
+                            "paper_id": pid,
+                            "title": data.get("title", ""),
+                            "category": data.get("tags", ["General"])[0] if data.get("tags") else "General",
+                            "tags": data.get("tags", []),
+                            "generated_at": data.get("generated_at", 0),
+                            "status": data.get("status", "complete"),
+                            "reading_time_min": 6,
+                            "summary_snippet": (data.get("abstract") or "")[:300],
+                        }
+                        results.append(item)
+                        try:
+                            upsert_deep_dive_index(item)
+                        except Exception:
+                            pass
                 except Exception:
                     continue
+
         results.sort(key=lambda x: x.get("generated_at", 0), reverse=True)
         return results
 
@@ -171,7 +279,7 @@ async def _download_and_parse_pdf(
 ) -> tuple[str, list[dict]]:
     """Download PDF and extract both text and figures.
     Returns (full_text, figures_list)."""
-    pdf_url = f"https://export.arxiv.org/pdf/{paper_id}"
+    pdf_url = f"https://arxiv.org/pdf/{paper_id}.pdf"
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
@@ -196,6 +304,19 @@ async def _download_and_parse_pdf(
         return "", []
 
 
+async def _notify_progress(cb, status: str, metadata: Optional[dict] = None):
+    if not cb:
+        return
+    try:
+        import inspect
+        if inspect.iscoroutinefunction(cb):
+            await cb(status, metadata)
+        else:
+            cb(status, metadata)
+    except Exception as exc:
+        logger.warning(f"Error calling progress callback with status '{status}': {exc}")
+
+
 async def generate_deep_dive(
     paper_id: str,
     paper_title: str,
@@ -207,6 +328,7 @@ async def generate_deep_dive(
     client: httpx.AsyncClient,
     cache: DeepDiveCache,
     chunk_cache=None,
+    progress_callback=None,
 ) -> DeepDiveResult:
     """Generate a full deep-dive article for a paper.
 
@@ -223,7 +345,8 @@ async def generate_deep_dive(
 
     # Check deep dive cache
     cached = cache.get(paper_id)
-    if cached and cached.status != "generating":
+    if cached and cached.status != "generating" and cached.status != "error":
+        await _notify_progress(progress_callback, "complete", {"cache_hit": True})
         return cached
 
     # --- Step 1: Get PDF text (cached or fresh download) ---
@@ -243,47 +366,51 @@ async def generate_deep_dive(
 
     if not full_text:
         # Download and parse PDF
+        await _notify_progress(progress_callback, "downloading_pdf")
+        download_start = time.time()
         full_text, figures = await _download_and_parse_pdf(paper_id, client)
         fig_pages = [fig["page"] for fig in figures]
+        download_duration = round(time.time() - download_start, 2)
+        logger.info(f"PDF download & parse took {download_duration}s")
 
         # Cache the extracted PDF text for future reuse
         if full_text and chunk_cache:
             chunk_cache.put_pdf_text(paper_id, full_text, fig_pages)
             logger.info(f"Cached PDF text for {paper_id} ({len(full_text)} chars)")
+    else:
+        download_duration = 0.0
 
     if not full_text:
         full_text = paper_abstract  # Fallback to abstract
 
     # --- Step 2: Build paper digest via chunking pipeline ---
     paper_digest = None
-    if chunk_cache and len(full_text) > 3000:
-        try:
-            paper_digest = await prepare_paper_digest(
-                paper_id=paper_id,
-                paper_title=paper_title,
-                full_text=full_text,
-                abstract=paper_abstract,
-                cache=chunk_cache,
-                config=config,
-            )
-            logger.info(
-                f"Paper digest ready: {len(paper_digest)} chars "
-                f"(original text: {len(full_text)} chars, "
-                f"reduction: {100 - len(paper_digest) * 100 // max(1, len(full_text))}%)"
-            )
-        except Exception as e:
-            logger.warning(f"Chunking pipeline failed, falling back to raw text: {e}")
+    reduction_pct = 0
+    chunk_duration = 0.0
+    if chunk_cache:
+        # Check digest cache first (if pre-computed)
+        cached_digest = chunk_cache.get_paper_digest(paper_id)
+        if cached_digest:
+            paper_digest = cached_digest
+            logger.info(f"Paper digest cache hit for {paper_id}")
+        else:
+            logger.info(f"Using direct single-pass generation for {paper_id} ({len(full_text)} chars)")
             paper_digest = None
 
     # --- Step 3: Generate structured deep dive content ---
     try:
+        await _notify_progress(progress_callback, "generating", {
+            "digest_length_chars": len(paper_digest) if paper_digest else len(full_text),
+            "digest_reduction_pct": reduction_pct,
+            "chunk_time_s": chunk_duration
+        })
         structured = await generate_deep_dive_content(
             paper_title=paper_title,
             paper_abstract=paper_abstract,
             paper_authors=paper_authors,
             paper_tags=paper_tags,
             full_text=full_text,
-            config=config.summary_agent,
+            config=config.deep_dive_agent,  # Use dedicated deep_dive_agent config
             fig_pages=fig_pages,
             paper_digest=paper_digest,
         )
@@ -316,6 +443,11 @@ async def generate_deep_dive(
             source_url=f"https://arxiv.org/abs/{paper_id}",
             status="complete",
         )
+        await _notify_progress(progress_callback, "complete", {
+            "total_chapters": len(result.chapters),
+            "generation_time_s": result.generation_time_s,
+            "model_used": config.deep_dive_agent.model
+        })
 
     except Exception as e:
         logger.error(f"Deep dive generation failed: {e}")
@@ -339,7 +471,9 @@ async def generate_deep_dive(
             source_url=f"https://arxiv.org/abs/{paper_id}",
             status="error",
         )
+        await _notify_progress(progress_callback, "error", {"error_message": str(e)})
 
-    # Cache result
-    cache.put(result)
+    # Cache result only if complete
+    if result.status == "complete":
+        cache.put(result)
     return result

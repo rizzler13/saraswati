@@ -70,11 +70,14 @@ interface AuthState {
   login: (email: string, password: string) => Promise<void>
   signup: (email: string, password: string) => Promise<void>
   loginWithGoogle: () => Promise<void>
+  loginAsGuest: () => void
   logout: () => Promise<void>
   trackPaperView: (id: string, title: string) => void
   saveChatMessage: (paperId: string, paperTitle: string, messages: ChatMessage[], attachedPaper?: any | null) => Promise<void>
   saveDeepDiveRecord: (paperId: string, paperTitle: string) => Promise<void>
   saveAttachedPaper: (paperId: string, attachedPaper: any | null) => Promise<void>
+  deleteChatSession: (paperId: string) => Promise<void>
+  deleteDeepDiveRecord: (paperId: string) => Promise<void>
 }
 
 const AuthContext = createContext<AuthState>({
@@ -87,15 +90,38 @@ const AuthContext = createContext<AuthState>({
   login: async () => {},
   signup: async () => {},
   loginWithGoogle: async () => {},
+  loginAsGuest: () => {},
   logout: async () => {},
   trackPaperView: () => {},
   saveChatMessage: async () => {},
   saveDeepDiveRecord: async () => {},
   saveAttachedPaper: async () => {},
+  deleteChatSession: async () => {},
+  deleteDeepDiveRecord: async () => {},
 })
 
 export function useAuth() {
   return useContext(AuthContext)
+}
+
+const GUEST_USER: User = {
+  uid: 'guest-local-user',
+  email: 'guest@saraswati.local',
+  displayName: 'Guest Researcher',
+  emailVerified: true,
+  isAnonymous: true,
+  metadata: {},
+  providerData: [],
+  refreshToken: '',
+  tenantId: null,
+  delete: async () => {},
+  getIdToken: async () => '',
+  getIdTokenResult: async () => ({} as any),
+  reload: async () => {},
+  toJSON: () => ({}),
+  phoneNumber: null,
+  photoURL: null,
+  providerId: 'custom',
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -108,6 +134,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   // Listen to auth state + handle redirect results from in-app browser OAuth
   useEffect(() => {
+    // Check if guest mode was previously enabled locally
+    const isGuest = localStorage.getItem('saraswati-guest-mode') === 'true'
+    if (isGuest) {
+      setUser(GUEST_USER)
+      setLoading(false)
+      return
+    }
+
     if (!configured || !auth) {
       setLoading(false)
       return
@@ -119,6 +153,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     })
 
     const unsub = onAuthStateChanged(auth, async (u) => {
+      if (localStorage.getItem('saraswati-guest-mode') === 'true') {
+        setUser(GUEST_USER)
+        setLoading(false)
+        return
+      }
       setUser(u)
       if (u && db) {
         // Load user data from Firestore
@@ -152,6 +191,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     })
     return unsub
   }, [configured])
+
+  const loginAsGuest = () => {
+    localStorage.setItem('saraswati-guest-mode', 'true')
+    setUser(GUEST_USER)
+  }
 
   const login = async (email: string, password: string) => {
     if (!auth) throw new Error('Firebase not configured')
@@ -199,8 +243,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   const logout = async () => {
-    if (!auth) return
-    await signOut(auth)
+    localStorage.removeItem('saraswati-guest-mode')
+    if (auth) {
+      await signOut(auth)
+    }
+    setUser(null)
   }
 
   const trackPaperView = (id: string, title: string) => {
@@ -210,8 +257,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return [entry, ...filtered].slice(0, 50)
     })
 
-    // Persist to Firestore
-    if (user && db) {
+    // Persist to Firestore if user logged in
+    if (user && db && user.uid !== 'guest-local-user') {
       const docRef = doc(db, 'users', user.uid)
       updateDoc(docRef, {
         viewedPapers: arrayUnion(entry),
@@ -220,71 +267,103 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   const saveChatMessage = async (paperId: string, paperTitle: string, updatedMessages: ChatMessage[], attachedPaper?: any | null) => {
-    if (!user || !db) return
-    const docRef = doc(db, 'users', user.uid)
-    try {
-      const snap = await getDoc(docRef)
-      const currentChats: ChatSession[] = snap.exists() ? (snap.data()?.chats || []) : []
-      const filtered = currentChats.filter(c => c.paperId !== paperId)
-      const existing = currentChats.find(c => c.paperId === paperId)
-      
-      const updatedChat: ChatSession = {
-        paperId,
-        paperTitle,
-        messages: updatedMessages,
-        attachedPaper: attachedPaper !== undefined ? attachedPaper : (existing?.attachedPaper || null),
-        updatedAt: Date.now()
+    if (!user) return
+    const currentChats = chats
+    const filtered = currentChats.filter(c => c.paperId !== paperId)
+    const existing = currentChats.find(c => c.paperId === paperId)
+    
+    const updatedChat: ChatSession = {
+      paperId,
+      paperTitle,
+      messages: updatedMessages,
+      attachedPaper: attachedPaper !== undefined ? attachedPaper : (existing?.attachedPaper || null),
+      updatedAt: Date.now()
+    }
+    const newChats = [updatedChat, ...filtered]
+    setChats(newChats)
+    
+    if (db && user.uid !== 'guest-local-user') {
+      try {
+        const docRef = doc(db, 'users', user.uid)
+        await updateDoc(docRef, { chats: newChats })
+      } catch (e) {
+        console.warn('Failed to save chat message:', e)
       }
-      const newChats = [updatedChat, ...filtered]
-      setChats(newChats)
-      await updateDoc(docRef, { chats: newChats })
-    } catch (e) {
-      console.warn('Failed to save chat message:', e)
     }
   }
 
   const saveDeepDiveRecord = async (paperId: string, paperTitle: string) => {
-    if (!user || !db) return
-    const docRef = doc(db, 'users', user.uid)
-    try {
-      const snap = await getDoc(docRef)
-      const currentDives: DeepDiveRecord[] = snap.exists() ? (snap.data()?.deepDives || []) : []
-      const filtered = currentDives.filter(d => d.paperId !== paperId)
-      
-      const updatedDive: DeepDiveRecord = {
-        paperId,
-        paperTitle,
-        updatedAt: Date.now()
+    if (!user) return
+    const currentDives = deepDives
+    const filtered = currentDives.filter(d => d.paperId !== paperId)
+    
+    const updatedDive: DeepDiveRecord = {
+      paperId,
+      paperTitle,
+      updatedAt: Date.now()
+    }
+    const newDives = [updatedDive, ...filtered]
+    setDeepDives(newDives)
+    
+    if (db && user.uid !== 'guest-local-user') {
+      try {
+        const docRef = doc(db, 'users', user.uid)
+        await updateDoc(docRef, { deepDives: newDives })
+      } catch (e) {
+        console.warn('Failed to save deep dive record:', e)
       }
-      const newDives = [updatedDive, ...filtered]
-      setDeepDives(newDives)
-      await updateDoc(docRef, { deepDives: newDives })
-    } catch (e) {
-      console.warn('Failed to save deep dive record:', e)
     }
   }
 
   const saveAttachedPaper = async (paperId: string, attachedPaper: any | null) => {
-    if (!user || !db) return
-    const docRef = doc(db, 'users', user.uid)
-    try {
-      const snap = await getDoc(docRef)
-      const currentChats: ChatSession[] = snap.exists() ? (snap.data()?.chats || []) : []
-      const filtered = currentChats.filter(c => c.paperId !== paperId)
-      const existing = currentChats.find(c => c.paperId === paperId)
-      
-      const updatedChat: ChatSession = {
-        paperId,
-        paperTitle: existing?.paperTitle || attachedPaper?.title || (paperId === 'global' ? 'Global Session' : 'Untitled Chat'),
-        messages: existing?.messages || [],
-        attachedPaper,
-        updatedAt: Date.now()
+    if (!user) return
+    const currentChats = chats
+    const filtered = currentChats.filter(c => c.paperId !== paperId)
+    const existing = currentChats.find(c => c.paperId === paperId)
+    
+    const updatedChat: ChatSession = {
+      paperId,
+      paperTitle: existing?.paperTitle || attachedPaper?.title || (paperId === 'global' ? 'Global Session' : 'Untitled Chat'),
+      messages: existing?.messages || [],
+      attachedPaper,
+      updatedAt: Date.now()
+    }
+    const newChats = [updatedChat, ...filtered]
+    setChats(newChats)
+    
+    if (db && user.uid !== 'guest-local-user') {
+      try {
+        const docRef = doc(db, 'users', user.uid)
+        await updateDoc(docRef, { chats: newChats })
+      } catch (e) {
+        console.warn('Failed to save attached paper:', e)
       }
-      const newChats = [updatedChat, ...filtered]
-      setChats(newChats)
-      await updateDoc(docRef, { chats: newChats })
-    } catch (e) {
-      console.warn('Failed to save attached paper:', e)
+    }
+  }
+
+  const deleteChatSession = async (paperId: string) => {
+    const newChats = chats.filter(c => c.paperId !== paperId)
+    setChats(newChats)
+    if (user && db && user.uid !== 'guest-local-user') {
+      try {
+        const docRef = doc(db, 'users', user.uid)
+        await updateDoc(docRef, { chats: newChats })
+      } catch (e) {
+        console.warn('Failed to delete chat:', e)
+      }
+    }
+  }
+
+  const deleteDeepDiveRecord = async (paperId: string) => {
+    const newDives = deepDives.filter(d => d.paperId !== paperId)
+    setDeepDives(newDives)
+    if (user && db && user.uid !== 'guest-local-user') {
+      try {
+        const docRef = doc(db, 'users', user.uid)
+        await updateDoc(docRef, { deepDives: newDives })
+      } catch (e) {
+        console.warn('Failed to delete deep dive record:', e)
+      }
     }
   }
 
@@ -300,11 +379,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         login,
         signup,
         loginWithGoogle,
+        loginAsGuest,
         logout,
         trackPaperView,
         saveChatMessage,
         saveDeepDiveRecord,
-        saveAttachedPaper
+        saveAttachedPaper,
+        deleteChatSession,
+        deleteDeepDiveRecord
       }}
     >
       {children}

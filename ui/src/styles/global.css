@@ -2901,9 +2901,95 @@ research-paper-tags {
   font-family: var(--font-mono);
   font-size: 12px;
   background: var(--bg-hover);
-  padding: 2px 4px;
+  padding: 2px 5px;
   border-radius: 4px;
   color: var(--accent-primary);
+  border: 1px solid var(--border-light);
+}
+
+/* Markdown Table Styles */
+.markdown-body .md-table-wrapper {
+  margin: 16px 0;
+  overflow-x: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+}
+
+.markdown-body table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  text-align: left;
+  line-height: 1.5;
+}
+
+.markdown-body th {
+  background: var(--bg-hover);
+  border-bottom: 2px solid var(--border);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 10px 14px;
+  white-space: nowrap;
+  letter-spacing: 0.02em;
+}
+
+.markdown-body td {
+  padding: 10px 14px;
+  vertical-align: top;
+  color: var(--text-body);
+  border-bottom: 1px solid var(--border-light);
+  border-right: 1px solid var(--border-light);
+}
+
+.markdown-body td:last-child {
+  border-right: none;
+}
+
+.markdown-body th:last-child {
+  border-right: none;
+}
+
+.markdown-body tr.md-tr:last-child td {
+  border-bottom: none;
+}
+
+.markdown-body tr.md-tr:hover {
+  background: var(--bg-hover);
+}
+
+/* Markdown Links */
+.markdown-body a.md-link {
+  color: var(--accent-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  word-break: break-all;
+  font-weight: 500;
+  transition: opacity 0.15s ease;
+}
+
+.markdown-body a.md-link:hover {
+  opacity: 0.8;
+}
+
+/* Markdown Blockquote */
+.markdown-body blockquote {
+  margin: 14px 0;
+  padding: 8px 16px;
+  border-left: 3px solid var(--accent-primary);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  border-radius: 0 6px 6px 0;
+  font-style: italic;
+}
+
+/* Markdown Horizontal Rule */
+.markdown-body hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 20px 0;
 }
 
 .dd-mermaid-wrapper {

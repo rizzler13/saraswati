@@ -151,7 +151,23 @@ function isCategory(q: string): boolean {
 }
 
 export function PaperList({ onPaperClick, searchQuery }: PaperListProps) {
-  const [papers, setPapers] = useState<Paper[]>([])
+  const [papers, setPapers] = useState<Paper[]>(() => {
+    // Seed immediately from localStorage for instant sub-second feed rendering
+    if (!searchQuery.trim()) {
+      try {
+        const cached = localStorage.getItem('saraswati_feed_cache')
+        if (cached) {
+          const parsed = JSON.parse(cached)
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            return parsed
+          }
+        }
+      } catch {
+        /* fallback to empty array */
+      }
+    }
+    return []
+  })
   const [page, setPage] = useState(1)
   const [hasMore, setHasMore] = useState(true)
   const [loading, setLoading] = useState(false)
@@ -159,7 +175,9 @@ export function PaperList({ onPaperClick, searchQuery }: PaperListProps) {
 
   // Reset papers when search query changes
   useEffect(() => {
-    setPapers([])
+    if (searchQuery.trim()) {
+      setPapers([])
+    }
     setPage(1)
     setHasMore(true)
     setError(null)
@@ -197,7 +215,15 @@ export function PaperList({ onPaperClick, searchQuery }: PaperListProps) {
         setPapers(prev => {
           const existingIds = new Set(prev.map(p => p.id))
           const newPapers = data.filter(p => !existingIds.has(p.id))
-          return [...prev, ...newPapers]
+          const merged = pageNum === 1 ? data : [...prev, ...newPapers]
+          if (pageNum === 1 && !searchQuery.trim() && merged.length > 0) {
+            try {
+              localStorage.setItem('saraswati_feed_cache', JSON.stringify(merged))
+            } catch {
+              /* ignore quota errors */
+            }
+          }
+          return merged
         })
       }
     } catch (e) {
