@@ -236,10 +236,24 @@ export function AgentChat({ attachedPaper, setAttachedPaper }: AgentChatProps) {
                     return next
                   })
                 } else if (event.type === 'error') {
-                  throw new Error(event.message || 'Stream generation error')
+                  console.error('SSE backend error:', event.message)
+                  assistantContent = `⚠️ Error: ${event.message || 'Generation failed. Please try again.'}`
+                  setMessages(prev => {
+                    const next = [...prev]
+                    const lastIdx = next.length - 1
+                    if (lastIdx >= 0 && next[lastIdx].role === 'assistant') {
+                      next[lastIdx] = {
+                        ...next[lastIdx],
+                        content: assistantContent,
+                        agent: assignedAgent
+                      }
+                    }
+                    return next
+                  })
+                  break
                 }
               } catch (e) {
-                // Ignore chunk parse errors
+                // Ignore non-JSON or chunk slice parse errors
               }
             }
           }

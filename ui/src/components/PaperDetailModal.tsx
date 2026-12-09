@@ -36,11 +36,26 @@ export function PaperDetailModal({
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+      const target = e.target as HTMLElement
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return
+      }
+
+      if (e.key === 'Escape') {
+        onClose()
+      } else if ((e.key === 'd' || e.key === 'D') && onDeepResearch) {
+        e.preventDefault()
+        e.stopPropagation()
+        onDeepResearch(paper)
+      } else if ((e.key === 'c' || e.key === 'C') && onResearch) {
+        e.preventDefault()
+        e.stopPropagation()
+        onResearch(paper)
+      }
     }
     window.addEventListener('keydown', handleKey)
     return () => window.removeEventListener('keydown', handleKey)
-  }, [onClose])
+  }, [onClose, onDeepResearch, onResearch, paper])
 
   const handleOverlayClick = (e: React.MouseEvent) => {
     if (e.target === e.currentTarget) onClose()
@@ -89,20 +104,22 @@ export function PaperDetailModal({
         <div className="modal-actions">
           {onDeepResearch && (
             <button
-              className="btn btn-outline"
+              className="btn btn-outline modal-btn-shortcut"
               onClick={() => onDeepResearch(paper)}
               id="btn-deep-dive"
             >
-              Deep Dive
+              <span>Deep Dive</span>
+              <kbd className="kbd-badge">D</kbd>
             </button>
           )}
           {onResearch && (
             <button
-              className="btn btn-outline"
+              className="btn btn-outline modal-btn-shortcut"
               onClick={() => onResearch(paper)}
               id="btn-deep-research"
             >
-              Chat with Paper
+              <span>Chat with Paper</span>
+              <kbd className="kbd-badge">C</kbd>
             </button>
           )}
           <a

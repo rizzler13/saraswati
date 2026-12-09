@@ -188,6 +188,23 @@ export function LandingPage({ onAuthAction }: LandingPageProps) {
         .bg-accent { background-color: #954330; }
         .border-accent { border-color: #954330; }
 
+        html {
+          scroll-behavior: smooth;
+        }
+        body {
+          -webkit-font-smoothing: antialiased;
+          -webkit-overflow-scrolling: touch;
+          text-rendering: optimizeLegibility;
+        }
+        button, a {
+          -webkit-tap-highlight-color: transparent;
+          user-select: none;
+          transition: transform 0.12s cubic-bezier(0.2, 0, 0, 1), background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
+        }
+        button:active, a:active {
+          transform: scale(0.975);
+        }
+
         /* Theme toggle animation */
         .landing-theme-toggle-icon {
           transition: transform 0.5s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.3s ease;

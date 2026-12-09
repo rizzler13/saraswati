@@ -152,11 +152,12 @@ function isCategory(q: string): boolean {
 
 export function PaperList({ onPaperClick, searchQuery }: PaperListProps) {
   const [papers, setPapers] = useState<Paper[]>(() => {
-    // Seed immediately from localStorage for instant sub-second feed rendering
+    // Seed immediately from localStorage for instant sub-second feed rendering if under 24h old
     if (!searchQuery.trim()) {
       try {
         const cached = localStorage.getItem('saraswati_feed_cache')
-        if (cached) {
+        const cacheTime = localStorage.getItem('saraswati_feed_cache_time')
+        if (cached && cacheTime && (Date.now() - Number(cacheTime) < 86400000)) {
           const parsed = JSON.parse(cached)
           if (Array.isArray(parsed) && parsed.length > 0) {
             return parsed
@@ -219,6 +220,7 @@ export function PaperList({ onPaperClick, searchQuery }: PaperListProps) {
           if (pageNum === 1 && !searchQuery.trim() && merged.length > 0) {
             try {
               localStorage.setItem('saraswati_feed_cache', JSON.stringify(merged))
+              localStorage.setItem('saraswati_feed_cache_time', String(Date.now()))
             } catch {
               /* ignore quota errors */
             }
@@ -329,15 +331,21 @@ export function PaperList({ onPaperClick, searchQuery }: PaperListProps) {
             className="paper-card"
             onClick={() => onPaperClick(paper)}
           >
-            {/* Thumbnail — paper first page from backend render */}
+            {/* Thumbnail — direct Hugging Face Cloudflare CDN */}
             <div className="paper-thumb">
               <img
-                src={`${API_BASE_URL}/api/papers/thumbnail/${paper.id}`}
+                src={paper.thumbnail_url || `https://cdn-thumbnails.huggingface.co/social-thumbnails/papers/${paper.id}.png`}
                 alt=""
                 className="paper-thumb-img"
                 loading="lazy"
                 onError={(e) => {
                   const img = e.target as HTMLImageElement
+                  // Try falling back to backend thumbnail redirect if direct CDN URL fails
+                  if (!img.dataset.retried) {
+                    img.dataset.retried = 'true'
+                    img.src = `${API_BASE_URL}/api/papers/thumbnail/${paper.id}`
+                    return
+                  }
                   img.style.display = 'none'
                   const parent = img.parentElement
                   if (parent) {

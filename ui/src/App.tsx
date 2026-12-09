@@ -30,6 +30,24 @@ export interface Paper {
   github_stars?: number
   github_forks?: number
   github_velocity?: number
+  thumbnail_url?: string
+}
+
+const TAB_TO_HASH: Record<TabView, string> = {
+  trending: 'trending',
+  methods: 'methods',
+  research: 'deep-dives',
+  agent: 'agent',
+  profile: 'profile',
+}
+
+const HASH_TO_TAB: Record<string, TabView> = {
+  trending: 'trending',
+  methods: 'methods',
+  'deep-dives': 'research',
+  research: 'research',
+  agent: 'agent',
+  profile: 'profile',
 }
 
 function MainApp() {
@@ -48,24 +66,169 @@ function MainApp() {
   const { data: stats } = usePolling<any>('/api/stats', 30000)
   const { data: graphData } = usePolling<GraphData>('/api/graph', 60000)
 
-  const handlePaperClick = (paper: Paper) => setSelectedPaper(paper)
-  const handleResearch = (paper: Paper) => {
+  const handleTabChange = (tab: TabView, push = true) => {
+    setActiveTab(tab)
+    if (tab !== 'research') setDeepResearchPaper(null)
+    setSelectedPaper(null)
+    if (push) {
+      const hash = TAB_TO_HASH[tab] || tab
+      if (window.location.hash !== `#${hash}`) {
+        window.history.pushState({ tab, viewingApp: true }, '', `#${hash}`)
+      }
+    }
+  }
+
+  const handlePaperClick = (paper: Paper, push = true) => {
+    setSelectedPaper(paper)
+    if (push) {
+      const currentTabHash = TAB_TO_HASH[activeTab] || activeTab
+      window.history.pushState(
+        { tab: activeTab, paperId: paper.id, viewingApp: true },
+        '',
+        `#${currentTabHash}/paper/${encodeURIComponent(paper.id)}`
+      )
+    }
+  }
+
+  const handleCloseModal = () => {
+    setSelectedPaper(null)
+    if (window.location.hash.includes('/paper/')) {
+      window.history.back()
+    }
+  }
+
+  const handleResearch = (paper: Paper, push = true) => {
     setSelectedPaper(null)
     setResearchPaper(null)
     setAgentAttachedPaper(paper)
     setActiveTab('agent')
+    if (push) {
+      window.history.pushState(
+        { tab: 'agent', agentPaperId: paper.id, viewingApp: true },
+        '',
+        `#agent/paper/${encodeURIComponent(paper.id)}`
+      )
+    }
   }
-  const handleDeepResearch = (paper: Paper) => {
+
+  const handleDeepResearch = (paper: Paper, push = true) => {
     setSelectedPaper(null)
     setResearchPaper(null)
     setDeepResearchPaper(paper)
     setActiveTab('research')
+    if (push) {
+      window.history.pushState(
+        { tab: 'research', deepDiveId: paper.id, deepDivePaper: paper, viewingApp: true },
+        '',
+        `#deep-dive/${encodeURIComponent(paper.id)}`
+      )
+    }
   }
 
   const handleDomainClick = (domain: string) => {
     setSearchQuery(domain)
-    setActiveTab('trending')
+    handleTabChange('trending')
   }
+
+  // Handle browser back/forward buttons and 2-finger trackpad swipe navigation
+  useEffect(() => {
+    const handlePopState = (e: PopStateEvent) => {
+      const rawHash = window.location.hash.replace(/^#\/?/, '')
+
+      if (!rawHash) {
+        setSelectedPaper(null)
+        setDeepResearchPaper(null)
+        setActiveTab('trending')
+        return
+      }
+
+      // 1. Deep dive view: #deep-dive/:id
+      if (rawHash.startsWith('deep-dive/')) {
+        const pid = decodeURIComponent(rawHash.replace('deep-dive/', ''))
+        setActiveTab('research')
+        setSelectedPaper(null)
+        if (e.state?.deepDivePaper) {
+          setDeepResearchPaper(e.state.deepDivePaper)
+        } else if (pid) {
+          const found = (papers || []).find(p => p.id === pid)
+          setDeepResearchPaper(found || {
+            id: pid,
+            title: pid,
+            abstract: '',
+            authors: [],
+            date: '',
+            source: 'huggingface',
+            url: `https://arxiv.org/abs/${pid}`,
+            score: 0
+          })
+        }
+        return
+      }
+
+      // 2. Paper modal: #[tab]/paper/:id
+      if (rawHash.includes('/paper/')) {
+        const [tabPart, rawPid] = rawHash.split('/paper/')
+        const pid = decodeURIComponent(rawPid)
+        const tab = HASH_TO_TAB[tabPart] || 'trending'
+        setActiveTab(tab)
+        setDeepResearchPaper(null)
+        const found = (papers || []).find(p => p.id === pid)
+        if (found) {
+          setSelectedPaper(found)
+        } else if (pid) {
+          setSelectedPaper({
+            id: pid,
+            title: pid,
+            abstract: '',
+            authors: [],
+            date: '',
+            source: 'huggingface',
+            url: `https://arxiv.org/abs/${pid}`,
+            score: 0
+          })
+        }
+        return
+      }
+
+      // 3. Regular Tab
+      setSelectedPaper(null)
+      setDeepResearchPaper(null)
+      const tab = HASH_TO_TAB[rawHash] || 'trending'
+      setActiveTab(tab)
+    }
+
+    window.addEventListener('popstate', handlePopState)
+    return () => window.removeEventListener('popstate', handlePopState)
+  }, [papers])
+
+  // Restore initial URL hash on mount
+  useEffect(() => {
+    const rawHash = window.location.hash.replace(/^#\/?/, '')
+    if (rawHash) {
+      if (rawHash.startsWith('deep-dive/')) {
+        const pid = decodeURIComponent(rawHash.replace('deep-dive/', ''))
+        setActiveTab('research')
+        setDeepResearchPaper({
+          id: pid,
+          title: pid,
+          abstract: '',
+          authors: [],
+          date: '',
+          source: 'huggingface',
+          url: `https://arxiv.org/abs/${pid}`,
+          score: 0
+        })
+      } else if (rawHash.includes('/paper/')) {
+        const [tabPart] = rawHash.split('/paper/')
+        const tab = HASH_TO_TAB[tabPart] || 'trending'
+        setActiveTab(tab)
+      } else if (HASH_TO_TAB[rawHash]) {
+        setActiveTab(HASH_TO_TAB[rawHash])
+      }
+    } else {
+      window.history.replaceState({ tab: 'trending', viewingApp: false }, '', '#trending')
+    }
+  }, [])
 
   const handleAuthAction = (mode: 'login' | 'signup') => {
     if (user) {
@@ -122,10 +285,7 @@ function MainApp() {
   return (
     <HudLayout
       activeTab={activeTab}
-      onTabChange={(tab) => {
-        setActiveTab(tab)
-        if (tab !== 'research') setDeepResearchPaper(null)
-      }}
+      onTabChange={handleTabChange}
       searchQuery={searchQuery}
       onSearchChange={setSearchQuery}
       papers={papers || []}
@@ -210,7 +370,7 @@ function MainApp() {
       {selectedPaper && (
         <PaperDetailModal
           paper={selectedPaper}
-          onClose={() => setSelectedPaper(null)}
+          onClose={handleCloseModal}
           onResearch={handleResearch}
           onDeepResearch={handleDeepResearch}
         />

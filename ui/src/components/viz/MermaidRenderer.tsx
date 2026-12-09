@@ -5,32 +5,33 @@
 import { useEffect, useRef, useState } from 'react'
 import mermaid from 'mermaid'
 
-// Initialize mermaid with monochrome + terracotta dark aesthetic
+// Initialize mermaid with refined academic aesthetic (15px font for high readability)
 mermaid.initialize({
   startOnLoad: false,
   theme: 'base',
   securityLevel: 'loose',
   fontFamily: 'var(--font-sans, system-ui)',
   themeVariables: {
-    primaryColor: '#1c1d1f',
-    primaryTextColor: '#e2e4e8',
-    primaryBorderColor: '#242628',
+    primaryColor: '#ffffff',
+    primaryTextColor: '#111827',
+    primaryBorderColor: '#d0d5dd',
     lineColor: '#c9553a',
-    secondaryColor: '#18191b',
-    tertiaryColor: '#121315',
-    nodeBorder: '#34373a',
-    mainBkg: '#1c1d1f',
-    textColor: '#e2e4e8',
-    edgeColor: '#8a8f98',
+    secondaryColor: '#f8fafc',
+    tertiaryColor: '#f1f5f9',
+    nodeBorder: '#d0d5dd',
+    mainBkg: '#ffffff',
+    textColor: '#111827',
+    edgeColor: '#64748b',
     arrowheadColor: '#c9553a',
-    fontSize: '14px',
+    fontSize: '15px',
   },
   flowchart: {
-    useMaxWidth: true,
+    useMaxWidth: false,
     htmlLabels: true,
-    nodeSpacing: 40,
-    rankSpacing: 50,
-    padding: 20,
+    nodeSpacing: 35,
+    rankSpacing: 45,
+    padding: 16,
+    curve: 'basis',
   },
 })
 
@@ -345,15 +346,18 @@ function repairMermaidSyntax(code: string): string {
     return convertMindmapToFlowchart(c)
   }
 
+  // Convert vertical flowcharts (TD/TB) to horizontal LR for clean pipeline visualization without eternal scrolling
+  c = c.replace(/^(flowchart|graph)\s+(TD|TB)\b/im, '$1 LR')
+
   // Ensure diagram has a recognized header
   const lines = c.split('\n')
   const firstLine = lines[0].trim()
   if (/^flowchart\s*$/i.test(firstLine)) {
-    c = c.replace(/^flowchart\s*$/i, 'flowchart TD')
+    c = c.replace(/^flowchart\s*$/i, 'flowchart LR')
   } else if (/^graph\s*$/i.test(firstLine)) {
-    c = c.replace(/^graph\s*$/i, 'graph TD')
+    c = c.replace(/^graph\s*$/i, 'graph LR')
   } else if (!/^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gitGraph|pie|mindmap|timeline|quadrantChart|xychart|architecture)\b/i.test(firstLine)) {
-    c = 'flowchart TD\n' + c
+    c = 'flowchart LR\n' + c
   }
 
   // Strip LaTeX backslashes inside labels (\hat{y} -> hat{y})
@@ -375,10 +379,11 @@ function repairMermaidSyntax(code: string): string {
  * that frequently crash the Mermaid 11 graphlib parser.
  */
 function simplifyMermaidSyntax(code: string): string {
-  return code
+  const s = code
     .split('\n')
     .filter(l => !/^\s*(subgraph\b|end\s*$|style\b|classDef\b|class\b|linkStyle\b)/i.test(l))
     .join('\n')
+  return s.replace(/^(flowchart|graph)\s+(TD|TB)\b/im, '$1 LR')
 }
 
 // Global FIFO queue with per-render timeout to serialize renders without deadlocks
@@ -430,6 +435,7 @@ function adjustSvgColors(container: HTMLDivElement) {
   svg.style.margin = '0 auto'
   svg.style.maxWidth = '100%'
   svg.style.height = 'auto'
+  svg.style.maxHeight = '480px'
 }
 
 export function MermaidRenderer({ code, title }: MermaidProps) {

@@ -264,6 +264,32 @@ export function ResearchTab({ initialPaper, onPaperClick, onNavigateToProfile }:
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialPaper])
 
+  // Sync browser URL hash and history state when a deep dive is shown
+  useEffect(() => {
+    if (deepDiveData && deepDiveData.chapters && deepDiveData.chapters.length > 0) {
+      const pid = deepDiveData.paper_id || (initialPaper ? initialPaper.id : '')
+      if (pid) {
+        const targetHash = `#deep-dive/${encodeURIComponent(pid)}`
+        if (window.location.hash !== targetHash) {
+          window.history.pushState({ tab: 'research', deepDiveId: pid, deepDiveData }, '', targetHash)
+        }
+      }
+    }
+  }, [deepDiveData, initialPaper])
+
+  // Handle browser back button / 2-finger trackpad swipe-back inside deep dive view
+  useEffect(() => {
+    const handlePop = () => {
+      const rawHash = window.location.hash.replace(/^#\/?/, '')
+      if (!rawHash.startsWith('deep-dive/')) {
+        setDeepDiveData(null)
+        setGeneratingPaper(null)
+      }
+    }
+    window.addEventListener('popstate', handlePop)
+    return () => window.removeEventListener('popstate', handlePop)
+  }, [])
+
   // Filter completed deep dives
   const completedDives = availableDives.filter(d => d.status === 'complete')
 
@@ -275,6 +301,9 @@ export function ResearchTab({ initialPaper, onPaperClick, onNavigateToProfile }:
         onBack={() => {
           setDeepDiveData(null)
           setGeneratingPaper(null)
+          if (window.location.hash.includes('deep-dive')) {
+            window.history.back()
+          }
         }}
         onRegenerate={regenerateDeepDive}
       />

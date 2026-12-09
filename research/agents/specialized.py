@@ -103,7 +103,7 @@ Include:
 - Practical implications
 
 Use LaTeX notation for any math: $inline$ or $$display$$.
-Use ```mermaid blocks for diagrams when helpful (flowchart TD or flowchart LR only, no emojis in node labels).
+Use ```mermaid blocks for diagrams when helpful (flowchart LR only, no emojis in node labels).
 Be thorough but readable. Target an audience of ML practitioners."""
 
 MATH_SYSTEM = """You are a mathematics expert analyzing the mathematical foundations of a research paper.
@@ -122,7 +122,7 @@ VIZ_SYSTEM = """You are a technical writer creating visual explanations of resea
 STRICT ACADEMIC STANDARD: DO NOT use emojis anywhere in your response or within diagrams (e.g. no emojis inside Mermaid node labels or titles).
 When asked about architecture or pipelines, create Mermaid diagrams.
 Use ```mermaid code blocks for diagrams.
-Supported diagram types: flowchart TD, flowchart LR, sequenceDiagram. ALWAYS wrap node labels in double quotes. Do NOT use mindmap.
+Supported diagram types: flowchart LR, sequenceDiagram. ALWAYS wrap node labels in double quotes. Do NOT use mindmap or flowchart TD.
 Also describe components in clear prose alongside diagrams.
 Use LaTeX for any math: $inline$ or $$display$$."""
 
@@ -220,7 +220,7 @@ async def chat_agent_stream(
         messages=messages,
         fallback=config.fallback,
         emergency=config.emergency,
-        temperature=config.temperature or 0.3,
+        temperature=getattr(config, "temperature", 0.3) or 0.3,
         max_tokens=4096,
     ):
         yield token
@@ -320,8 +320,7 @@ RULES:
 - Be specific. "The model achieves 95.2% accuracy on ImageNet" NOT "the model performs well"
 - Ask probing questions in the prose. "But wait — does this hold up when...?"
 - Citations must reference real papers mentioned in the text
-- STRICT ACADEMIC STANDARD: DO NOT use emojis anywhere in your output (neither in headings, paragraphs, bullet points, callout boxes, tables, nor inside Mermaid diagram node labels or titles). Saraswati is a serious research and academic workspace; emojis diminish the dignity and scientific rigor of the scholarship.
-- For the `mermaid` block type: ALWAYS use `flowchart TD` or `flowchart LR`. Do NOT use `mindmap` or other experimental diagram types. Do NOT put emojis in node labels. Wrap all node label strings in double quotes. Construct highly detailed, comprehensive, and technically granular architecture flowcharts mapping out the complete pipeline. Do NOT output simple linear flows of 3-4 nodes. Instead, map out the detailed internal sub-components, layers, routing mechanisms, routing layers, gates, query/key/value projections, attention heads, feed-forward pathways, layer normalizations, residual connections, and specific tensor shapes/dimensions where possible. Group them using nested subgraphs (e.g. "Input Prep", "Attention Mechanism", "MoE Routing & Experts", "Output Layer") to keep it extremely clean yet highly technical and information-dense.
+- For the `mermaid` block type: ALWAYS use `flowchart LR` (horizontal left-to-right flow). NEVER use `flowchart TD` or vertical layouts. Horizontal left-to-right flow ensures natural readability across modern widescreen displays without vertical scrolling. Do NOT use `mindmap` or other experimental diagram types. Do NOT put emojis in node labels. Wrap all node label strings in double quotes. Construct highly detailed, comprehensive, and technically granular architecture flowcharts mapping out the complete pipeline. Group components into logical horizontal subgraphs (e.g. "Input Prep", "Backbone Network", "Prediction Head", "Loss Formulation"). Ensure node label text is concise, clear, and focused (2-4 words per block) so blocks remain balanced, readable, and uniform in size. Do NOT use garish or loud inline color styles.
 - In the 'figure_explanations' array, write a definitive, descriptive, and context-informed title for the 'title' field of each figure (e.g. 'Training loss curves under different gating parameters' instead of generic titles). Do NOT use 'Short name' or any generic placeholder. Extracted figure explanations must be extremely short, summarized captions (maximum 15-20 words).
 - The "figure_explanations" array must contain exactly the number of items specified in the EXTRACTED FIGURES INFO user prompt section.
 - Output ONLY valid JSON, no markdown wrapping, no text before or after the JSON"""

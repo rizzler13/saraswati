@@ -497,7 +497,8 @@
   border: 1px solid var(--dd-mermaid-border);
   border-radius: 12px;
   padding: 24px;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: visible;
   max-width: 1000px;
   width: 100%;
   box-sizing: border-box;
@@ -538,15 +539,15 @@
 .dd-mermaid-container {
   width: 100%;
   max-width: 100%;
-  max-height: 600px;
   overflow-x: auto;
   overflow-y: hidden;
-  padding: 8px 0;
+  padding: 14px 6px 18px;
   display: flex;
-  justify-content: center;
+  justify-content: safe center;
   align-items: center;
   scrollbar-width: thin;
   scrollbar-color: var(--dd-border) transparent;
+  -webkit-overflow-scrolling: touch;
 }
 
 .dd-mermaid-container::-webkit-scrollbar {
@@ -570,8 +571,10 @@
 .dd-mermaid-container svg {
   max-width: 100%;
   height: auto !important;
+  max-height: 480px;
   display: block;
   margin: 0 auto;
+  overflow: visible;
 }
 
 .dd-mermaid-container svg .node:hover rect,

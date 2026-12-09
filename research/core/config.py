@@ -21,6 +21,7 @@ class ProviderConfig:
     emergency: Optional[str] = None
     extra_fallbacks: list[str] = field(default_factory=list)
     api_key_env: str = ""
+    temperature: float = 0.3
 
     @property
     def api_key(self) -> Optional[str]:

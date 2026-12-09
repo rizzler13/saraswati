@@ -138,6 +138,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const isGuest = localStorage.getItem('saraswati-guest-mode') === 'true'
     if (isGuest) {
       setUser(GUEST_USER)
+      try {
+        const storedChats = localStorage.getItem('saraswati-guest-chats')
+        if (storedChats) setChats(JSON.parse(storedChats))
+        const storedDives = localStorage.getItem('saraswati-guest-deepdives')
+        if (storedDives) setDeepDives(JSON.parse(storedDives))
+      } catch (e) {
+        console.warn('Failed to parse guest localStorage data:', e)
+      }
       setLoading(false)
       return
     }
@@ -289,6 +297,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } catch (e) {
         console.warn('Failed to save chat message:', e)
       }
+    } else {
+      try {
+        localStorage.setItem('saraswati-guest-chats', JSON.stringify(newChats))
+      } catch (e) {}
     }
   }
 
@@ -312,6 +324,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } catch (e) {
         console.warn('Failed to save deep dive record:', e)
       }
+    } else {
+      try {
+        localStorage.setItem('saraswati-guest-deepdives', JSON.stringify(newDives))
+      } catch (e) {}
     }
   }
 
@@ -338,6 +354,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } catch (e) {
         console.warn('Failed to save attached paper:', e)
       }
+    } else {
+      try {
+        localStorage.setItem('saraswati-guest-chats', JSON.stringify(newChats))
+      } catch (e) {}
     }
   }
 
@@ -351,6 +371,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } catch (e) {
         console.warn('Failed to delete chat:', e)
       }
+    } else {
+      try {
+        localStorage.setItem('saraswati-guest-chats', JSON.stringify(newChats))
+      } catch (e) {}
     }
   }
 
@@ -364,6 +388,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } catch (e) {
         console.warn('Failed to delete deep dive record:', e)
       }
+    } else {
+      try {
+        localStorage.setItem('saraswati-guest-deepdives', JSON.stringify(newDives))
+      } catch (e) {}
     }
   }
 
