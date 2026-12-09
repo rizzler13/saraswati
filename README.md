@@ -29,7 +29,7 @@ Realtime Research Radar. Monitors scientific knowledge flow, crawls new research
 
 - **Frontend**: React + Vite, Tailwind-like custom CSS design token system, responsive HUD layouts, custom KaTeX math block renderers, and Mermaid diagram renderers.
 - **Backend**: FastAPI + Uvicorn + LiteLLM, structured JSON agents, multi-agent orchestrator, and local SQLite data store.
-- **Deployment**: AWS Serverless Lambda (Docker container) for the backend, S3 + CloudFront static site hosting for the frontend, with automated deploy and invalidation scripts.
+- **Deployment**: Vercel (frontend), Render (FastAPI backend in Docker), Supabase (Postgres + S3-compatible Storage), Firebase Auth, and GitHub Actions for scheduled crawls and encrypted daily backups. See `MIGRATION.md`.
 
 ---
 

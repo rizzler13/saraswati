@@ -48,6 +48,7 @@ class Paper:
     github_stars: int = 0
     github_forks: int = 0
     github_velocity: float = 0.0
+    thumbnail_url: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -164,9 +165,17 @@ def _parse_hf_response_data(data: list) -> list[Paper]:
         if not upvotes:
             upvotes = item.get("numUpvotes", 0)
 
-        pub_date = paper_data.get("publishedAt", paper_data.get("date", ""))
+        # Prioritize submittedOnDailyAt so the paper reflects the day it was featured on HF Daily
+        pub_date = paper_data.get("submittedOnDailyAt", "")
+        if not pub_date:
+            pub_date = item.get("publishedAt", "") or paper_data.get("publishedAt", "") or paper_data.get("date", "")
         if pub_date and "T" in pub_date:
             pub_date = pub_date[:10]
+
+        # Extract thumbnail URL directly from HuggingFace Cloudflare CDN
+        thumb_url = item.get("thumbnail") or paper_data.get("thumbnail") or item.get("thumbnailUrl") or paper_data.get("thumbnailUrl")
+        if not thumb_url and arxiv_id:
+            thumb_url = f"https://cdn-thumbnails.huggingface.co/social-thumbnails/papers/{arxiv_id}.png"
 
         tags = _guess_tags(title + " " + summary)
 
@@ -192,7 +201,30 @@ def _parse_hf_response_data(data: list) -> list[Paper]:
             pdf_url=f"https://arxiv.org/pdf/{arxiv_id}" if arxiv_id else "",
             code_url=code_url,
             github_stars=github_stars,
+            thumbnail_url=thumb_url or "",
         ))
+    return papers
+
+async def sync_hf_daily_papers(client: httpx.AsyncClient) -> list[Paper]:
+    """
+    Rapid, standalone sync of today's HuggingFace Daily Papers into database.
+    Takes < 500ms, completely decoupled from slow arXiv crawling.
+    """
+    papers = []
+    try:
+        resp = await client.get(HF_DAILY_API, timeout=10.0)
+        if resp.status_code == 200:
+            papers = _parse_hf_response_data(resp.json())
+            if papers:
+                papers.sort(key=lambda p: p.hf_upvotes, reverse=True)
+                upsert_papers([p.to_dict() for p in papers])
+                _set_cached("hf_daily", papers)
+                logger.info(f"⚡ Successfully synced {len(papers)} HuggingFace daily papers into database.")
+                return papers
+        else:
+            logger.warning(f"HF daily papers returned status {resp.status_code}")
+    except Exception as e:
+        logger.error(f"Failed to sync HF daily papers: {e}")
     return papers
 
 async def fetch_huggingface_daily(client: httpx.AsyncClient) -> list[Paper]:
@@ -204,22 +236,95 @@ async def fetch_huggingface_daily(client: httpx.AsyncClient) -> list[Paper]:
     if cached is not None:
         return cached
 
-    papers = []
+    papers = await sync_hf_daily_papers(client)
+    if papers:
+        return papers
+
+    # Fallback to direct GET without upsert if sync encountered an issue
     try:
-        resp = await client.get(HF_DAILY_API, timeout=15.0)
-        if resp.status_code != 200:
-            logger.warning(f"HF daily papers returned {resp.status_code}")
-            return papers
-
-        papers = _parse_hf_response_data(resp.json())
-        papers.sort(key=lambda p: p.hf_upvotes, reverse=True)
-        logger.info(f"Fetched {len(papers)} papers from HuggingFace daily")
-        _set_cached("hf_daily", papers)
-
+        resp = await client.get(HF_DAILY_API, timeout=10.0)
+        if resp.status_code == 200:
+            papers = _parse_hf_response_data(resp.json())
+            papers.sort(key=lambda p: p.hf_upvotes, reverse=True)
+            _set_cached("hf_daily", papers)
     except Exception as e:
         logger.error(f"HF daily papers fetch failed: {e}")
 
     return papers
+
+
+_paper_details_cache: dict[str, tuple[float, dict]] = {}
+_PAPER_DETAILS_TTL = 3600.0  # 1 hour in-memory cache
+
+async def fetch_paper_details(client: httpx.AsyncClient, paper_id: str) -> dict:
+    """
+    Fetch rich metadata for a specific paper from Hugging Face papers API.
+    Returns:
+      - githubRepo, githubStars
+      - projectPage
+      - linkedModels (models on HF Hub)
+      - linkedDatasets (datasets on HF Hub)
+      - linkedSpaces (demo spaces on HF Hub)
+      - upvotes, discussionId
+    """
+    if not paper_id or not isinstance(paper_id, str):
+        return {}
+    clean_id = paper_id.strip()
+    if not clean_id:
+        return {}
+
+    now = time.time()
+    if clean_id in _paper_details_cache:
+        ts, cached_details = _paper_details_cache[clean_id]
+        if now - ts < _PAPER_DETAILS_TTL:
+            return cached_details
+
+    url = f"https://huggingface.co/api/papers/{clean_id}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+    }
+    try:
+        resp = await client.get(url, headers=headers, timeout=5.0)
+        if resp.status_code == 200:
+            data = resp.json()
+            _paper_details_cache[clean_id] = (now, data)
+            return data
+        elif resp.status_code == 404:
+            # Paper not tracked on HF
+            _paper_details_cache[clean_id] = (now, {})
+            return {}
+        else:
+            logger.debug(f"HF paper details returned status {resp.status_code} for {clean_id}")
+    except Exception as e:
+        logger.debug(f"Failed to fetch HF paper details for {clean_id}: {e}")
+async def fetch_arxiv_paper_by_id(client: httpx.AsyncClient, paper_id: str) -> Optional[dict]:
+    """Fetch single paper metadata by arXiv ID with caching."""
+    if not paper_id or not isinstance(paper_id, str):
+        return None
+    clean_id = re.sub(r'v\d+$', '', paper_id.strip())
+    if not clean_id or clean_id == 'global':
+        return None
+
+    try:
+        resp = await client.get(
+            f"https://export.arxiv.org/api/query?id_list={clean_id}",
+            headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"},
+            timeout=10.0,
+        )
+        if resp.status_code == 200 and "<entry>" in resp.text:
+            import xml.etree.ElementTree as ET
+            root = ET.fromstring(resp.text)
+            ns = {"atom": "http://www.w3.org/2005/Atom"}
+            entry = root.find("atom:entry", ns)
+            if entry is not None:
+                title_el = entry.find("atom:title", ns)
+                summary_el = entry.find("atom:summary", ns)
+                title = title_el.text.strip().replace("\n", " ") if title_el is not None and title_el.text else ""
+                abstract = summary_el.text.strip().replace("\n", " ") if summary_el is not None and summary_el.text else ""
+                return {"id": clean_id, "title": title, "abstract": abstract}
+    except Exception as e:
+        logger.debug(f"fetch_arxiv_paper_by_id error for {paper_id}: {e}")
+    return None
 
 
 async def search_huggingface(client: httpx.AsyncClient, query: str) -> list[Paper]:
@@ -646,8 +751,6 @@ def _parse_arxiv_response(xml_text: str, default_category: str = "") -> list[Pap
 
 _is_refreshing = False
 
-IS_LAMBDA = "AWS_LAMBDA_FUNCTION_NAME" in os.environ
-
 async def get_trending_papers(client: httpx.AsyncClient) -> list[Paper]:
     """
     Get trending papers by querying the SQLite database.
@@ -663,8 +766,7 @@ async def get_trending_papers(client: httpx.AsyncClient) -> list[Paper]:
     if not db_results:
         logger.info("Database is empty on query. Starting background refresh...")
         # Trigger async refresh in background to prevent HTTP lockup/timeout
-        if not IS_LAMBDA:
-            _trigger_background_refresh(client)
+        _trigger_background_refresh(client)
         
         # Load local disk cache if present as instant fallback, otherwise return empty list
         fallback = load_cached_papers()
@@ -673,8 +775,7 @@ async def get_trending_papers(client: httpx.AsyncClient) -> list[Paper]:
         return []
     else:
         # DB has papers, trigger background refresh if needed
-        if not IS_LAMBDA:
-            _trigger_background_refresh(client)
+        _trigger_background_refresh(client)
 
     # Convert SQLite dict rows back to Paper instances
     papers = []
@@ -854,10 +955,7 @@ async def _refresh_papers_now(client: httpx.AsyncClient) -> list[Paper]:
     # Write legacy cache
     try:
         sorted_papers = sorted(all_papers_dict.values(), key=lambda x: x.score, reverse=True)
-        if "AWS_LAMBDA_FUNCTION_NAME" in os.environ:
-            cache_dir = Path("/tmp/cache")
-        else:
-            cache_dir = Path(__file__).parent.parent.parent / "data" / "cache"
+        cache_dir = Path(__file__).parent.parent.parent / "data" / "cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_file = cache_dir / "papers.json"
         cache_file.write_text(json.dumps([p.to_dict() for p in sorted_papers[:200]], indent=2))

@@ -54,6 +54,7 @@ from .agents.deep_dive import (
 )
 from .sources.papers import (
     get_trending_papers,
+    sync_hf_daily_papers,
     search_arxiv,
     search_huggingface,
     fetch_huggingface_daily,
@@ -70,11 +71,8 @@ logger = logging.getLogger("saraswati.server")
 # --- Config ---
 config = ResearchConfig.from_env()
 
-IS_LAMBDA = "AWS_LAMBDA_FUNCTION_NAME" in os.environ
 DB_PATH_ENV = os.getenv("DATABASE_PATH")
-if IS_LAMBDA:
-    PERSISTENT_DATA_DIR = Path("/tmp")
-elif DB_PATH_ENV:
+if DB_PATH_ENV:
     PERSISTENT_DATA_DIR = Path(DB_PATH_ENV).parent
 else:
     PERSISTENT_DATA_DIR = Path(__file__).parent.parent / "data"
@@ -106,40 +104,35 @@ app.add_middleware(
 )
 
 async def _periodic_hf_daily_refresh():
-    """Fetch fresh HuggingFace daily papers every 6 hours and upsert into DB.
+    """Fetch fresh HuggingFace daily papers every hour and upsert into DB.
     
     This is the lightweight, high-frequency loop that ensures the trending feed
-    always has today's HF Daily Papers. Each step is isolated so a single
-    failure (e.g. network blip, GitHub rate limit) cannot crash the pipeline.
+    always has today's HF Daily Papers. Takes < 500ms and never stalls.
     """
+    # Small initial delay to let server start up cleanly
+    await asyncio.sleep(15)
     while True:
         try:
             client = await get_client()
-            logger.info("⏰ HF Daily Refresh: Starting scheduled update...")
-
-            # Step 1: Fetch today's HF daily papers
-            from research.sources.papers import fetch_huggingface_daily, _refresh_papers_now
-            hf_papers = await fetch_huggingface_daily(client)
-            logger.info(f"⏰ HF Daily Refresh: Fetched {len(hf_papers)} papers from HuggingFace")
-
-            # Step 2: Run full refresh (HF + arXiv + field queries + GitHub stats + DB upsert)
-            await _refresh_papers_now(client)
-            logger.info(f"⏰ HF Daily Refresh: Full refresh complete at {datetime.now().isoformat()}")
-
+            logger.info("⏰ HF Daily Refresh: Starting hourly sync...")
+            from research.sources.papers import sync_hf_daily_papers
+            hf_papers = await sync_hf_daily_papers(client)
+            _trending_memory_cache.clear()
+            logger.info(f"⏰ HF Daily Refresh: Synced {len(hf_papers)} papers from HuggingFace at {datetime.now().isoformat()}")
         except Exception as e:
             logger.error(f"⏰ HF Daily Refresh error: {e}", exc_info=True)
 
-        # Wait 6 hours (21600 seconds)
-        await asyncio.sleep(21600)
+        # Wait 1 hour (3600 seconds)
+        await asyncio.sleep(3600)
 
 
 async def _daily_backfill_scheduler():
     """Once per day, crawl the past 7 days of HF papers to catch anything missed.
     
-    This acts as a safety net: even if the 6-hour refresh fails a few times
+    This acts as a safety net: even if hourly refresh fails a few times
     in a row, the daily backfill will re-sync the full week of papers.
     """
-    # Wait 1 hour after startup before first backfill (let the fast refresh run first)
+    # Wait 1 hour after startup before first backfill
     await asyncio.sleep(3600)
 
     while True:
@@ -162,15 +155,6 @@ async def _daily_backfill_scheduler():
 
         # Wait 24 hours (86400 seconds)
         await asyncio.sleep(86400)
-
-
-@app.on_event("startup")
-async def startup_event():
-    init_db()
-    if not IS_LAMBDA:
-        asyncio.create_task(_periodic_hf_daily_refresh())
-        asyncio.create_task(_daily_backfill_scheduler())
-        logger.info("🟢 Scheduled: HF Daily Refresh (every 6h) + Daily Backfill (every 24h)")
 
 
 @app.middleware("http")
@@ -215,24 +199,33 @@ async def get_client() -> httpx.AsyncClient:
     return _client
 
 
-_startup_tasks = set()
+_background_tasks = set()
 
 @app.on_event("startup")
 async def startup():
-    """Initialize SQLite database and run a background task to refresh papers."""
+    """Initialize database and start scheduled background tasks."""
     from .core.db import init_db
     try:
         init_db()
-        logger.info("SQLite database initialized successfully.")
+        logger.info("Database initialized successfully.")
         
-        if not IS_LAMBDA:
-            # Trigger background crawl on startup asynchronously
-            client = await get_client()
-            from .sources.papers import get_trending_papers
-            task = asyncio.create_task(get_trending_papers(client))
-            _startup_tasks.add(task)
-            task.add_done_callback(_startup_tasks.discard)
-            logger.info("Triggered initial background papers crawl (strong reference held).")
+        # These in-process loops only run while the instance is awake. On hosts that
+        # sleep when idle (Render free tier), .github/workflows/cron.yml calls
+        # /api/admin/cron/* on a fixed schedule as the guaranteed path.
+        client = await get_client()
+        # 1. Immediately sync today's Hugging Face Daily papers (<500ms)
+        from .sources.papers import sync_hf_daily_papers
+        for coro in (
+            sync_hf_daily_papers(client),
+            # 2. Recurring fast HF Daily refresh (every 1 hour)
+            _periodic_hf_daily_refresh(),
+            # 3. Historical backfill (every 24h)
+            _daily_backfill_scheduler(),
+        ):
+            task = asyncio.create_task(coro)
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
+        logger.info("🟢 Scheduled: Fast HF Daily Refresh (every 1h) + Daily Backfill (every 24h)")
     except Exception as e:
         logger.error(f"Failed to initialize database: {e}")
 
@@ -275,36 +268,41 @@ async def papers_trending(page: int = 1, limit: int = 50, category: Optional[str
     if cache_key in _trending_memory_cache:
         timestamp, cached_res = _trending_memory_cache[cache_key]
         if now - timestamp < 60.0:
-            if not IS_LAMBDA:
-                asyncio.create_task(_async_trigger_refresh())
             return cached_res
 
     from .core.db import query_trending_papers
+    from .sources.papers import sync_hf_daily_papers
     try:
         results = query_trending_papers(page=page, limit=limit, category=category)
-        if not results:
-            if category:
-                # Fallback to general trending papers if specific category has no SQL entries yet
-                results = query_trending_papers(page=page, limit=limit, category=None)
-            if not results and page == 1:
-                cached = load_cached_papers()
-                if cached:
-                    results = [p.to_dict() for p in cached[:limit]]
         
+        # Self-healing check: if database has no papers on page 1, sync today's HF papers immediately
+        if not results and page == 1:
+            if not category:
+                logger.info("Feed is empty in DB. Triggering instant HuggingFace daily sync...")
+                client = await get_client()
+                await sync_hf_daily_papers(client)
+                results = query_trending_papers(page=page, limit=limit, category=category)
+            else:
+                # Fallback to general trending papers if specific category has no entries yet
+                results = query_trending_papers(page=page, limit=limit, category=None)
+
         # Populate in-memory cache
         _trending_memory_cache[cache_key] = (now, results)
 
-        # Trigger background refresh asynchronously if 10-min window elapsed
-        if not IS_LAMBDA:
-            asyncio.create_task(_async_trigger_refresh())
-
         return results
     except Exception as e:
-        logger.error(f"Trending papers failed: {e}")
-        cached = load_cached_papers()
-        if cached:
-            return [p.to_dict() for p in cached[:limit]]
+        logger.error(f"Trending papers failed: {e}", exc_info=True)
         return []
+
+
+@app.post("/api/papers/sync")
+async def papers_sync():
+    """Trigger an immediate sync of HuggingFace daily papers into the database."""
+    client = await get_client()
+    from .sources.papers import sync_hf_daily_papers
+    papers = await sync_hf_daily_papers(client)
+    _trending_memory_cache.clear()
+    return {"status": "ok", "synced_count": len(papers)}
 
 
 @app.get("/api/papers/search")
@@ -391,119 +389,22 @@ async def papers_daily():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-async def generate_thumbnail_task(paper_id: str, thumb_path: Path, s3_bucket: Optional[str] = None):
-    """Background task to fetch PDF and render thumbnail without blocking event loop."""
-    import base64
-    from .parsing.pdf_parser import render_first_page_thumbnail
-
-    safe_id = paper_id.replace("/", "_").replace(".", "_")
-    
-    # If S3 is enabled, check S3 first
-    if s3_bucket:
-        try:
-            import boto3
-            s3_client = boto3.client("s3")
-            s3_key = f"thumbnails/{safe_id}.png"
-            s3_client.head_object(Bucket=s3_bucket, Key=s3_key)
-            return  # Already exists in S3
-        except Exception:
-            pass
-    elif thumb_path.exists():
-        return
-
-    logger.info(f"Asynchronously downloading PDF and generating thumbnail for {paper_id}...")
-    pdf_url = f"https://arxiv.org/pdf/{paper_id}.pdf"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            resp = await client.get(pdf_url, headers=headers)
-            if resp.status_code == 200:
-                # Render CPU-bound thumbnail in separate thread to keep event loop free
-                data_uri = await asyncio.to_thread(render_first_page_thumbnail, resp.content, 240)
-                if data_uri and data_uri.startswith("data:image/png;base64,"):
-                    b64_data = data_uri.split(",")[1]
-                    img_bytes = base64.b64decode(b64_data)
-                    
-                    if s3_bucket:
-                        import boto3
-                        s3_client = boto3.client("s3")
-                        s3_key = f"thumbnails/{safe_id}.png"
-                        s3_client.put_object(
-                            Bucket=s3_bucket,
-                            Key=s3_key,
-                            Body=img_bytes,
-                            ContentType="image/png"
-                        )
-                        logger.info(f"Successfully uploaded thumbnail for {paper_id} to S3")
-                    else:
-                        thumb_path.parent.mkdir(parents=True, exist_ok=True)
-                        thumb_path.write_bytes(img_bytes)
-                        logger.info(f"Successfully generated thumbnail for {paper_id}")
-                    return
-            logger.warning(f"Failed to fetch PDF for thumbnail: arXiv returned {resp.status_code}")
-    except Exception as e:
-        logger.warning(f"Error in background thumbnail generation for {paper_id}: {e}")
-
-
 @app.get("/api/papers/thumbnail/{paper_id:path}")
+@app.head("/api/papers/thumbnail/{paper_id:path}")
 async def papers_thumbnail(paper_id: str, background_tasks: BackgroundTasks):
-    """Get first page thumbnail of a paper as PNG."""
-    from fastapi.responses import Response, RedirectResponse, JSONResponse
+    """Get first page thumbnail of a paper as PNG (accelerated via Hugging Face Cloudflare CDN)."""
+    from fastapi.responses import RedirectResponse
     paper_id = paper_id.strip()
     if not paper_id:
         raise HTTPException(status_code=400, detail="Invalid paper ID")
 
-    safe_id = paper_id.replace("/", "_").replace(".", "_")
-    s3_bucket = os.getenv("S3_BUCKET_NAME")
-    
-    if s3_bucket:
-        import boto3
-        s3_client = boto3.client("s3")
-        s3_key = f"thumbnails/{safe_id}.png"
-        try:
-            # Check if exists in S3
-            s3_client.head_object(Bucket=s3_bucket, Key=s3_key)
-            # Generate pre-signed URL (valid for 1 hour)
-            url = s3_client.generate_presigned_url(
-                "get_object",
-                Params={"Bucket": s3_bucket, "Key": s3_key},
-                ExpiresIn=3600
-            )
-            return RedirectResponse(url=url)
-        except Exception:
-            # Doesn't exist in S3. If running on Lambda, generate synchronously to ensure completion
-            IS_LAMBDA = os.getenv("AWS_LAMBDA_FUNCTION_NAME") is not None
-            if IS_LAMBDA:
-                await generate_thumbnail_task(paper_id, None, s3_bucket=s3_bucket)
-                try:
-                    # Retry getting the URL after synchronous creation
-                    url = s3_client.generate_presigned_url(
-                        "get_object",
-                        Params={"Bucket": s3_bucket, "Key": s3_key},
-                        ExpiresIn=3600
-                    )
-                    return RedirectResponse(url=url)
-                except Exception:
-                    pass
-            else:
-                background_tasks.add_task(generate_thumbnail_task, paper_id, None, s3_bucket=s3_bucket)
-    else:
-        # Check local cache first
-        thumb_cache_dir = CACHE_DIR / "thumbnails"
-        thumb_cache_dir.mkdir(parents=True, exist_ok=True)
-        thumb_path = thumb_cache_dir / f"{safe_id}.png"
-
-        if thumb_path.exists():
-            return Response(content=thumb_path.read_bytes(), media_type="image/png")
-
-        # Queue background generation task locally
-        background_tasks.add_task(generate_thumbnail_task, paper_id, thumb_path)
-
-    # Immediately return 404 to let frontend fall back to CSS placeholder instantly
-    return JSONResponse(status_code=404, content={"detail": "Thumbnail generating in background"})
+    # Fast path: Redirect directly to Hugging Face Cloudflare CDN (< 20ms response, zero backend PDF rendering)
+    cdn_url = f"https://cdn-thumbnails.huggingface.co/social-thumbnails/papers/{paper_id}.png"
+    return RedirectResponse(
+        url=cdn_url,
+        status_code=302,
+        headers={"Cache-Control": "public, max-age=86400"}
+    )
 
 
 # ===================================================================
@@ -516,12 +417,33 @@ async def research(req: ResearchRequest):
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="Query is required")
 
+    paper_title = req.paper_title
+    paper_abstract = req.paper_abstract
+
+    # Auto-recover paper abstract and title from database or arXiv if missing (e.g. from saved chat sessions)
+    if req.paper_id and (not paper_abstract or not paper_title):
+        try:
+            from research.core.db import get_paper_by_id
+            db_p = get_paper_by_id(req.paper_id)
+            if db_p:
+                paper_abstract = paper_abstract or db_p.get("abstract", "")
+                paper_title = paper_title or db_p.get("title", "")
+            else:
+                from research.sources.papers import fetch_arxiv_paper_by_id
+                client = await get_client()
+                arxiv_p = await fetch_arxiv_paper_by_id(client, req.paper_id)
+                if arxiv_p:
+                    paper_abstract = paper_abstract or arxiv_p.get("abstract", "")
+                    paper_title = paper_title or arxiv_p.get("title", "")
+        except Exception:
+            pass
+
     # Build context from paper
     context_parts = []
-    if req.paper_title:
-        context_parts.append(f"PAPER TITLE: {req.paper_title}")
-    if req.paper_abstract:
-        context_parts.append(f"ABSTRACT: {req.paper_abstract}")
+    if paper_title:
+        context_parts.append(f"PAPER TITLE: {paper_title}")
+    if paper_abstract:
+        context_parts.append(f"ABSTRACT: {paper_abstract}")
     context = "\n\n".join(context_parts) if context_parts else "No paper context provided."
 
     try:
@@ -546,11 +468,62 @@ async def research_stream(req: ResearchRequest):
     from fastapi.responses import StreamingResponse
     from research.agents.specialized import classify_query, chat_agent_stream
 
+    paper_title = req.paper_title
+    paper_abstract = req.paper_abstract
+
+    # Auto-recover paper abstract and title from database or arXiv if missing (e.g. from saved chat sessions)
+    if req.paper_id and (not paper_abstract or not paper_title):
+        try:
+            from research.core.db import get_paper_by_id
+            db_p = get_paper_by_id(req.paper_id)
+            if db_p:
+                paper_abstract = paper_abstract or db_p.get("abstract", "")
+                paper_title = paper_title or db_p.get("title", "")
+            else:
+                from research.sources.papers import fetch_arxiv_paper_by_id
+                client = await get_client()
+                arxiv_p = await fetch_arxiv_paper_by_id(client, req.paper_id)
+                if arxiv_p:
+                    paper_abstract = paper_abstract or arxiv_p.get("abstract", "")
+                    paper_title = paper_title or arxiv_p.get("title", "")
+        except Exception:
+            pass
+
     context_parts = []
-    if req.paper_title:
-        context_parts.append(f"PAPER TITLE: {req.paper_title}")
-    if req.paper_abstract:
-        context_parts.append(f"ABSTRACT: {req.paper_abstract}")
+    if paper_title:
+        context_parts.append(f"PAPER TITLE: {paper_title}")
+    if paper_abstract:
+        context_parts.append(f"ABSTRACT: {paper_abstract}")
+
+    # Enrich with Hugging Face live metadata (code repo, models, datasets, spaces)
+    if req.paper_id:
+        try:
+            client = await get_client()
+            from research.sources.papers import fetch_paper_details
+            hf_details = await fetch_paper_details(client, req.paper_id)
+            if hf_details:
+                if hf_details.get("githubRepo"):
+                    stars_str = f" ({hf_details.get('githubStars')} stars)" if hf_details.get('githubStars') else ""
+                    context_parts.append(f"OFFICIAL CODE REPOSITORY: {hf_details['githubRepo']}{stars_str}")
+                if hf_details.get("projectPage"):
+                    context_parts.append(f"PROJECT PAGE: {hf_details['projectPage']}")
+                if hf_details.get("linkedModels"):
+                    models = [m.get("id") for m in hf_details["linkedModels"] if m.get("id")][:5]
+                    if models:
+                        context_parts.append(f"LINKED HUGGING FACE MODELS: {', '.join(models)}")
+                if hf_details.get("linkedDatasets"):
+                    datasets = [d.get("id") for d in hf_details["linkedDatasets"] if d.get("id")][:5]
+                    if datasets:
+                        context_parts.append(f"LINKED DATASETS: {', '.join(datasets)}")
+                if hf_details.get("linkedSpaces"):
+                    spaces = [s.get("id") for s in hf_details["linkedSpaces"] if s.get("id")][:5]
+                    if spaces:
+                        context_parts.append(f"INTERACTIVE DEMOS / SPACES: {', '.join(spaces)}")
+                if hf_details.get("upvotes"):
+                    context_parts.append(f"COMMUNITY UPVOTES: {hf_details['upvotes']}")
+        except Exception as e:
+            logger.debug(f"HF details enrichment skipped: {e}")
+
     context = "\n\n".join(context_parts) if context_parts else "No paper context provided."
 
     agent_type = classify_query(req.query)
@@ -620,14 +593,7 @@ async def run_deep_dive_generation_sync(
         logger.error(f"Failed to generate deep dive for {paper_id} in background task: {e}")
         # Remove placeholder from cache so the user doesn't get stuck with a stale placeholder
         try:
-            key_name = dd_cache._key(paper_id)
-            if dd_cache.s3:
-                s3_key = f"deep_dives/{key_name}"
-                dd_cache.s3.delete_object(Bucket=dd_cache.bucket_name, Key=s3_key)
-            else:
-                path = dd_cache.cache_dir / key_name
-                if path.exists():
-                    path.unlink()
+            dd_cache.delete(paper_id)
             logger.info(f"Cleared placeholder for {paper_id} due to generation failure.")
         except Exception as err:
             logger.error(f"Failed to clear placeholder for {paper_id}: {err}")
@@ -646,14 +612,7 @@ async def deep_dive_generate(req: DeepDiveRequest, background_tasks: BackgroundT
     if req.force:
         logger.info(f"Force regeneration requested for {paper_id}. Clearing cache...")
         try:
-            key_name = dd_cache._key(paper_id)
-            if dd_cache.s3:
-                s3_key = f"deep_dives/{key_name}"
-                dd_cache.s3.delete_object(Bucket=dd_cache.bucket_name, Key=s3_key)
-            else:
-                path = dd_cache.cache_dir / key_name
-                if path.exists():
-                    path.unlink()
+            dd_cache.delete(paper_id)
             logger.info(f"Cleared cache for {paper_id}")
         except Exception as e:
             logger.error(f"Failed to clear cache for {paper_id}: {e}")
@@ -684,7 +643,7 @@ async def deep_dive_generate(req: DeepDiveRequest, background_tasks: BackgroundT
             "message": "Deep dive is being generated. Please check back shortly.",
         }
 
-    # Put a placeholder in cache to mark as generating (shared across Lambda instances via S3/Disk)
+    # Put a placeholder in cache to mark as generating (shared across instances via object storage/disk)
     placeholder = DeepDiveResult(
         paper_id=paper_id,
         title=req.title,
@@ -697,40 +656,9 @@ async def deep_dive_generate(req: DeepDiveRequest, background_tasks: BackgroundT
     )
     dd_cache.put(placeholder)
 
-    # Launch task asynchronously
-    if IS_LAMBDA:
-        func_name = os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
-        if func_name:
-            try:
-                import boto3
-                lambda_client = boto3.client("lambda")
-                payload = {
-                    "action": "generate_deep_dive",
-                    "paper_id": paper_id,
-                    "title": req.title,
-                    "abstract": req.abstract,
-                    "authors": req.authors,
-                    "date": req.date,
-                    "tags": req.tags,
-                }
-                logger.info(f"Invoking background Lambda function '{func_name}' for paper {paper_id}")
-                lambda_client.invoke(
-                    FunctionName=func_name,
-                    InvocationType="Event",  # Asynchronous execution
-                    Payload=json.dumps(payload),
-                )
-                return {
-                    "paper_id": paper_id,
-                    "title": req.title,
-                    "status": "generating",
-                    "message": "Deep dive is being generated in the background.",
-                }
-            except Exception as e:
-                logger.error(f"Failed to invoke Lambda asynchronously for {paper_id}: {e}. Falling back to background task.")
-    
-    # Fallback to asyncio.create_task (works locally / non-serverless)
+    # Launch generation as a background task on the event loop
     logger.info(f"Scheduling generation for {paper_id} as a local background task on the asyncio event loop.")
-    asyncio.create_task(
+    task = asyncio.create_task(
         run_deep_dive_generation_sync(
             paper_id=paper_id,
             title=req.title,
@@ -740,6 +668,9 @@ async def deep_dive_generate(req: DeepDiveRequest, background_tasks: BackgroundT
             tags=req.tags,
         )
     )
+    # Keep a strong reference so the task isn't garbage-collected mid-generation
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
     return {
         "paper_id": paper_id,
         "title": req.title,
@@ -975,12 +906,51 @@ async def graph():
 #  DIAGNOSTICS & HEALTH
 # ===================================================================
 
+def _require_admin(x_admin_token: Optional[str]):
+    """Admin endpoints are disabled unless ADMIN_TOKEN is set, and require it in X-Admin-Token."""
+    import hmac
+    admin_token = os.getenv("ADMIN_TOKEN")
+    if not admin_token:
+        raise HTTPException(status_code=403, detail="Forbidden: ADMIN_TOKEN is not configured on the server")
+    if not x_admin_token or not hmac.compare_digest(x_admin_token, admin_token):
+        raise HTTPException(status_code=403, detail="Forbidden: Invalid or missing admin token")
+
+
+@app.post("/api/admin/cron/{job}")
+async def run_cron_job(job: str, x_admin_token: Optional[str] = Header(None)):
+    """Scheduled jobs, called by .github/workflows/cron.yml.
+
+    refresh  - sync HF daily papers + full arXiv/GitHub trending refresh (was EventBridge 6h)
+    backfill - re-crawl the past 7 days of HF daily papers (was EventBridge daily)
+    """
+    _require_admin(x_admin_token)
+    client = await get_client()
+    from .sources.papers import _refresh_papers_now, crawl_huggingface_historical
+    from .core.db import upsert_papers
+
+    started = time.time()
+    if job == "refresh":
+        hf_papers = await sync_hf_daily_papers(client)
+        papers = await _refresh_papers_now(client)
+        result = {"hf_daily_synced": len(hf_papers), "papers_refreshed": len(papers)}
+    elif job == "backfill":
+        historical = await crawl_huggingface_historical(client, days_back=7)
+        if historical:
+            upsert_papers([p.to_dict() for p in historical])
+        result = {"historical_upserted": len(historical)}
+    else:
+        raise HTTPException(status_code=404, detail=f"Unknown cron job '{job}'")
+
+    _trending_memory_cache.clear()
+    duration = round(time.time() - started, 1)
+    logger.info(f"⏰ Cron job '{job}' finished in {duration}s: {result}")
+    return {"status": "success", "job": job, "duration_s": duration, **result}
+
+
 @app.get("/api/admin/trigger_crawl")
 async def trigger_crawl(x_admin_token: Optional[str] = Header(None)):
     """Manually trigger the papers crawl and return the result synchronously for debugging."""
-    admin_token = os.getenv("ADMIN_TOKEN")
-    if admin_token and x_admin_token != admin_token:
-        raise HTTPException(status_code=403, detail="Forbidden: Invalid or missing admin token")
+    _require_admin(x_admin_token)
 
     client = await get_client()
     try:
@@ -994,8 +964,9 @@ async def trigger_crawl(x_admin_token: Optional[str] = Header(None)):
 
 
 @app.post("/api/admin/clear_cache")
-async def clear_local_cache():
+async def clear_local_cache(x_admin_token: Optional[str] = Header(None)):
     """Clear all local disk caches (deep dives, PDF text, thumbnails, and chunk summaries)."""
+    _require_admin(x_admin_token)
     try:
         import shutil
         if CACHE_DIR.exists():

@@ -39,6 +39,7 @@ class DeepDiveResult:
     chapters: list[dict] = field(default_factory=list)
     citations: list[str] = field(default_factory=list)
     figures: list[dict] = field(default_factory=list)
+    artifacts: dict = field(default_factory=dict)
     generated_at: float = 0.0
     generation_time_s: float = 0.0
     source_url: str = ""
@@ -48,27 +49,26 @@ class DeepDiveResult:
         return asdict(self)
 
 
-import os
-import boto3
+from ..core.storage import get_s3_client, get_bucket_name
 
 class DeepDiveCache:
-    """Simple S3 and file-based cache for deep-dive articles."""
+    """Object storage (S3-compatible) and file-based cache for deep-dive articles."""
 
     def __init__(self, cache_dir: str = "data/cache/deep_dives", ttl: int = 86400 * 7):
         self.cache_dir = Path(cache_dir)
         self.ttl = ttl
-        self.bucket_name = os.getenv("S3_BUCKET_NAME")
-        self.s3 = None
-        if self.bucket_name:
-            try:
-                self.s3 = boto3.client("s3")
-                logger.info(f"Using AWS S3 bucket '{self.bucket_name}' for deep-dive cache.")
-            except Exception as e:
-                logger.warning(f"Failed to initialize S3 client: {e}. Falling back to disk cache.")
-                self.s3 = None
-        
-        if not self.s3:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.bucket_name = get_bucket_name()
+        self.s3 = get_s3_client()
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def delete(self, paper_id: str):
+        """Remove a cached deep dive (or placeholder) from object storage and local disk."""
+        key_name = self._key(paper_id)
+        if self.s3:
+            self.s3.delete_object(Bucket=self.bucket_name, Key=f"deep_dives/{key_name}")
+        path = self.cache_dir / key_name
+        if path.exists():
+            path.unlink()
 
     def _candidate_keys(self, paper_id: str) -> list[str]:
         raw = str(paper_id).strip()
@@ -349,8 +349,23 @@ async def generate_deep_dive(
         await _notify_progress(progress_callback, "complete", {"cache_hit": True})
         return cached
 
-    # --- Step 1: Get PDF text (cached or fresh download) ---
+    # --- Step 1: Get PDF text & HuggingFace metadata ---
     logger.info(f"Generating deep-dive for: {paper_title}")
+
+    # Fetch HuggingFace paper details (code repo, stars, models, datasets, spaces)
+    from ..sources.papers import fetch_paper_details
+    hf_details = await fetch_paper_details(client, paper_id)
+    artifacts = {}
+    if hf_details:
+        artifacts = {
+            "github_repo": hf_details.get("githubRepo"),
+            "github_stars": hf_details.get("githubStars"),
+            "project_page": hf_details.get("projectPage"),
+            "linked_models": [m.get("id") for m in hf_details.get("linkedModels", []) if m.get("id")],
+            "linked_datasets": [d.get("id") for d in hf_details.get("linkedDatasets", []) if d.get("id")],
+            "linked_spaces": [s.get("id") for s in hf_details.get("linkedSpaces", []) if s.get("id")],
+            "hf_upvotes": hf_details.get("upvotes", 0),
+        }
 
     full_text = ""
     figures = []
@@ -381,7 +396,14 @@ async def generate_deep_dive(
         download_duration = 0.0
 
     if not full_text:
-        full_text = paper_abstract  # Fallback to abstract
+        fallback_parts = [paper_abstract]
+        if artifacts.get("github_repo"):
+            fallback_parts.append(f"Official Repository: {artifacts['github_repo']}")
+        if artifacts.get("linked_models"):
+            fallback_parts.append(f"Open Weights / Models: {', '.join(artifacts['linked_models'])}")
+        if artifacts.get("linked_datasets"):
+            fallback_parts.append(f"Associated Datasets: {', '.join(artifacts['linked_datasets'])}")
+        full_text = "\n\n".join(fallback_parts)
 
     # --- Step 2: Build paper digest via chunking pipeline ---
     paper_digest = None
@@ -415,10 +437,36 @@ async def generate_deep_dive(
             paper_digest=paper_digest,
         )
 
-        # Merge figure explanations from LLM JSON to figures list
-        explanations = structured.get("figure_explanations", [])
+        # Sanitize chapters: eliminate stray strings, rescue leaked figure explanations, and prune empty benchmarks
+        raw_chapters = structured.get("chapters", [])
+        clean_chapters = []
+        leaked_explanations = []
+
+        if isinstance(raw_chapters, list):
+            for item in raw_chapters:
+                if isinstance(item, dict):
+                    if item.get("title") or item.get("number"):
+                        clean_blocks = []
+                        for b in item.get("content", []):
+                            if isinstance(b, dict):
+                                if b.get("type") == "benchmark":
+                                    if b.get("rows") and len(b["rows"]) > 0:
+                                        clean_blocks.append(b)
+                                else:
+                                    clean_blocks.append(b)
+                        item["content"] = clean_blocks
+                        clean_chapters.append(item)
+                    elif "explanation" in item:
+                        leaked_explanations.append(item)
+                elif isinstance(item, list):
+                    for sub in item:
+                        if isinstance(sub, dict) and "explanation" in sub:
+                            leaked_explanations.append(sub)
+
+        # Merge figure explanations from LLM JSON or rescued array
+        explanations = structured.get("figure_explanations") or leaked_explanations or []
         for i, fig in enumerate(figures):
-            if i < len(explanations):
+            if i < len(explanations) and isinstance(explanations[i], dict):
                 fig["title"] = explanations[i].get("title", f"Figure {i+1}")
                 fig["explanation"] = explanations[i].get("explanation", "Visual representation from the paper.")
             else:
@@ -426,6 +474,22 @@ async def generate_deep_dive(
                 fig["explanation"] = "Visual asset from the paper."
 
         generation_time = time.time() - start_time
+
+        # Anti-downgrade protection: NEVER overwrite a richer, superior existing cache
+        existing = cache.get(paper_id)
+        if existing and existing.status == "complete" and len(existing.chapters) > len(clean_chapters):
+            logger.warning(
+                f"Existing cache for {paper_id} has {len(existing.chapters)} chapters "
+                f"vs newly generated {len(clean_chapters)}. Preserving superior existing cache!"
+            )
+            return existing
+
+        status = "complete"
+        if len(clean_chapters) < 3:
+            logger.warning(f"Generation for {paper_id} produced only {len(clean_chapters)} chapters.")
+            if existing and existing.status == "complete":
+                return existing
+            status = "incomplete"
 
         result = DeepDiveResult(
             paper_id=paper_id,
@@ -435,13 +499,14 @@ async def generate_deep_dive(
             date=paper_date,
             tags=paper_tags,
             abstract=paper_abstract,
-            chapters=structured.get("chapters", []),
+            chapters=clean_chapters,
             citations=structured.get("citations", []),
             figures=figures,
+            artifacts=artifacts,
             generated_at=time.time(),
             generation_time_s=round(generation_time, 1),
             source_url=f"https://arxiv.org/abs/{paper_id}",
-            status="complete",
+            status=status,
         )
         await _notify_progress(progress_callback, "complete", {
             "total_chapters": len(result.chapters),
@@ -455,17 +520,22 @@ async def generate_deep_dive(
         result = DeepDiveResult(
             paper_id=paper_id,
             title=paper_title,
-            subtitle="Generation failed",
+            subtitle="Generation Failed",
             authors=paper_authors,
             date=paper_date,
             tags=paper_tags,
             abstract=paper_abstract,
             chapters=[{
-                "number": "01",
-                "title": "Error",
-                "lede": f"Deep-dive generation encountered an error: {str(e)}",
-                "content": [{"type": "prose", "text": f"Please check that your API keys (GROQ_API_KEY or OPENROUTER_API_KEY) are correctly configured in the .env file.\n\nError details: {str(e)}"}],
+                "title": "Error Generating Deep Dive",
+                "subtitle": "An unexpected error occurred during generation",
+                "sections": [{
+                    "heading": "Error Details",
+                    "content": f"Failed to generate deep dive: {str(e)}. Please check your API keys or try again later.",
+                    "block_type": "text"
+                }]
             }],
+            figures=[],
+            artifacts=artifacts,
             generated_at=time.time(),
             generation_time_s=round(generation_time, 1),
             source_url=f"https://arxiv.org/abs/{paper_id}",

@@ -1,30 +1,51 @@
+# Render Blueprint — Saraswati backend (FastAPI in Docker)
+# Dashboard: New > Blueprint > pick this repo. Secrets marked `sync: false` are prompted on first deploy.
+# Free tier: 512 MB RAM, sleeps after 15 min idle, no persistent disk (all state lives in Supabase).
 services:
   - type: web
     name: saraswati-backend
-    runtime: python
-    python:
-      version: "3.11.12"
-    # Install dependencies from requirements.txt
-    buildCommand: "pip install -r requirements.txt"
-    # Start command launches uvicorn on Render's assigned $PORT
-    startCommand: "python -m uvicorn research.server:app --host 0.0.0.0 --port $PORT"
+    runtime: docker
+    plan: free
+    # Pick the region closest to your Supabase project
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /
+    autoDeploy: true
     envVars:
-      - key: DATABASE_PATH
-        value: /data/saraswati.db
-      - key: PYTHON_VERSION
-        value: "3.11.12"
-      # Fill these in on the Render Dashboard
+      # Supabase Postgres — use the *pooler* connection string (Render has no IPv6)
+      - key: DATABASE_URL
+        sync: false
+      # Supabase Storage (S3-compatible) — deep-dive + chunk cache
+      - key: S3_BUCKET_NAME
+        value: saraswati-cache
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_REGION
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      # Shared secret for /api/admin/* (GitHub Actions cron uses the same value)
+      - key: ADMIN_TOKEN
+        sync: false
+      # LLM providers
       - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_ALT_API_KEY
         sync: false
       - key: OPENROUTER_API_KEY
         sync: false
+      - key: OPENROUTER_ALT_API_KEY
+        sync: false
       - key: CEREBRAS_API_KEY
         sync: false
-    disk:
-      name: saraswati-db-volume
-      mountPath: /data
-      sizeGB: 1
-
-# Keep-alive cron: pings /health every 14 minutes to prevent free-tier spin-down
-# NOTE: Render free tier cron jobs are limited. If this doesn't work,
-# use https://cron-job.org (free) to hit your /health endpoint instead.
+      - key: CEREBRAS_ALT_API_KEY
+        sync: false
+      - key: CEREBRAS_ALT2_API_KEY
+        sync: false
+      # Optional: raises GitHub API limit for repo-star enrichment from 60 to 5000 req/h
+      # (fine-grained PAT with no permissions is enough)
+      - key: GITHUB_TOKEN
+        sync: false

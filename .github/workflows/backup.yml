@@ -1,0 +1,60 @@
+# Daily backup of Supabase Postgres + Storage bucket (Supabase free tier has no backups).
+# The archive is encrypted because artifacts on a public repo are downloadable by any GitHub user.
+#
+# Repo secrets: DATABASE_URL (Supabase pooler URL), S3_BUCKET_NAME, S3_ENDPOINT_URL, S3_REGION,
+#               S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, BACKUP_PASSPHRASE
+# Restore: see MIGRATION.md → "Restoring a backup"
+name: Backup
+
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Dump Postgres
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          mkdir -p backup
+          # pg_dump must be >= the server's major version; the postgres image pins it
+          docker run --rm -e DATABASE_URL postgres:17 \
+            sh -c 'pg_dump "$DATABASE_URL" --schema=public --no-owner --no-privileges --format=custom' \
+            > backup/db.dump
+          test -s backup/db.dump
+          ls -lh backup/db.dump
+
+      - name: Sync Storage bucket
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.S3_REGION }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}
+          S3_ENDPOINT_URL: ${{ secrets.S3_ENDPOINT_URL }}
+        run: |
+          aws configure set default.s3.addressing_style path
+          aws s3 sync "s3://$S3_BUCKET_NAME" backup/storage --endpoint-url "$S3_ENDPOINT_URL" --only-show-errors
+          echo "Storage objects: $(find backup/storage -type f | wc -l)"
+
+      - name: Encrypt
+        env:
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          test -n "$BACKUP_PASSPHRASE"
+          NAME="saraswati-backup-$(date -u +%Y-%m-%d)"
+          tar czf - backup | gpg --batch --yes --symmetric --cipher-algo AES256 \
+            --passphrase "$BACKUP_PASSPHRASE" -o "$NAME.tar.gz.gpg"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.tar.gz.gpg
+          retention-days: 30
+          if-no-files-found: error

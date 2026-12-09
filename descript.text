@@ -22,7 +22,7 @@ Realtime Research Radar. Monitors scientific knowledge flow, crawls new research
 
 - **Frontend**: React + Vite, Tailwind-like custom HSL/CSS design token system, responsive HUD layouts, custom KaTeX math block renderers, and Mermaid diagram renderers.
 - **Backend**: FastAPI + Uvicorn + LiteLLM, structured JSON agents, multi-agent orchestrator, and local SQLite data store (`data/saraswati.db`).
-- **Deployment**: AWS Serverless Lambda (Docker container) for the backend, S3 + CloudFront static site hosting for the frontend, with automated deploy and invalidation scripts.
+- **Deployment**: Vercel (frontend), Render (FastAPI backend in Docker), Supabase (Postgres + S3-compatible Storage), Firebase Auth, and GitHub Actions for scheduled crawls and encrypted daily backups. See `MIGRATION.md`.
 
 ---
 
@@ -69,17 +69,18 @@ Open your browser to [http://localhost:5173](http://localhost:5173) to access th
 
 ---
 
-## Production Deployment to AWS
+## Production Deployment
 
-The codebase includes full support for serverless AWS deployment:
-- **Backend (Lambda + ECR)**: Built as a Docker image and deployed to AWS Lambda using Python and `boto3` (`deploy_aws.py`).
-- **Frontend (S3 + CloudFront)**: Built and synced automatically using `deploy_frontend.py` which resolves API Gateway endpoints, updates the config dynamically, uploads assets to S3, and invalidates the CloudFront CDN cache.
+| Layer | Service |
+|---|---|
+| Frontend | Vercel (`ui/vercel.json`) |
+| Backend | Render, Docker (`render.yaml`, `Dockerfile`) |
+| Database | Supabase Postgres |
+| Cache storage | Supabase Storage (S3-compatible) |
+| Auth | Firebase |
+| Cron + backups | GitHub Actions (`.github/workflows/`) |
 
-To deploy the stack:
-```bash
-# Build and deploy both backend and frontend to AWS
-python deploy_aws.py
-```
+Pushing to `main` redeploys both Vercel and Render. Full setup steps: `MIGRATION.md`.
 
 ---
 

@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from .storage import get_s3_client, get_bucket_name
+
 logger = logging.getLogger("saraswati.chunker")
 
 # ===========================================================================
@@ -53,20 +55,14 @@ class ChunkCache:
             paper_digests/     ← keyed by paper_id
             pdf_text/          ← keyed by paper_id
     
-    When S3_BUCKET_NAME is set, uses S3 with the same key structure under
+    When object storage is configured (see core/storage.py), uses it with the same key structure under
     a `chunker/` prefix.  Disk is still used as a fast local fallback.
     """
 
     def __init__(self, cache_dir: str):
         self.cache_dir = Path(cache_dir)
-        self.bucket_name = os.getenv("S3_BUCKET_NAME")
-        self.s3 = None
-        if self.bucket_name:
-            try:
-                import boto3
-                self.s3 = boto3.client("s3")
-            except Exception:
-                self.s3 = None
+        self.bucket_name = get_bucket_name()
+        self.s3 = get_s3_client()
         # Always create local dirs (fast local fallback even if S3 is primary)
         for sub in ("chunk_summaries", "paper_digests", "pdf_text"):
             (self.cache_dir / sub).mkdir(parents=True, exist_ok=True)

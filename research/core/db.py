@@ -41,6 +41,7 @@ def init_db():
             github_stars INTEGER DEFAULT 0,
             github_forks INTEGER DEFAULT 0,
             github_velocity REAL DEFAULT 0.0,
+            thumbnail_url TEXT,
             fetched_at INTEGER
         )
         """)
@@ -64,6 +65,11 @@ def init_db():
         )
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_dd_index_gen ON deep_dives_index(generated_at DESC)")
+
+        # Supabase exposes the public schema over its REST API. Enabling RLS with no
+        # policies blocks that path; the backend connects as the table owner and is unaffected.
+        cursor.execute("ALTER TABLE papers ENABLE ROW LEVEL SECURITY")
+        cursor.execute("ALTER TABLE deep_dives_index ENABLE ROW LEVEL SECURITY")
     else:
         # SQLite initialization
         DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -87,6 +93,7 @@ def init_db():
             github_stars INTEGER DEFAULT 0,
             github_forks INTEGER DEFAULT 0,
             github_velocity REAL DEFAULT 0.0,
+            thumbnail_url TEXT,
             fetched_at INTEGER
         )
         """)
@@ -109,6 +116,17 @@ def init_db():
         )
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_dd_index_gen ON deep_dives_index(generated_at DESC)")
+
+    # Migration check: ensure thumbnail_url column exists in existing tables.
+    # On Postgres a failed statement aborts the transaction (and the commit below
+    # would silently roll back the CREATE TABLEs), so use IF NOT EXISTS there.
+    if IS_POSTGRES:
+        cursor.execute("ALTER TABLE papers ADD COLUMN IF NOT EXISTS thumbnail_url TEXT")
+    else:
+        try:
+            cursor.execute("ALTER TABLE papers ADD COLUMN thumbnail_url TEXT")
+        except Exception:
+            pass
 
     conn.commit()
 
@@ -201,8 +219,9 @@ def get_placeholder(query: str) -> str:
         # Swap scalar MAX function to PostgreSQL GREATEST function and add table prefix to resolve ambiguity
         q = q.replace('MAX(excluded.github_stars, github_stars)', 'GREATEST(excluded.github_stars, papers.github_stars)')
         q = q.replace('MAX(excluded.github_forks, github_forks)', 'GREATEST(excluded.github_forks, papers.github_forks)')
-        # Add table prefix to resolve code_url ambiguity
+        # Add table prefix to resolve code_url and thumbnail_url ambiguity
         q = q.replace('COALESCE(excluded.code_url, code_url)', 'COALESCE(excluded.code_url, papers.code_url)')
+        q = q.replace('COALESCE(excluded.thumbnail_url, thumbnail_url)', 'COALESCE(excluded.thumbnail_url, papers.thumbnail_url)')
         return q
     return query
 
@@ -224,10 +243,10 @@ def upsert_papers(papers: list[dict]):
         query = """
         INSERT INTO papers (
             id, title, abstract, authors, date, source, url, score, category, tags,
-            hf_upvotes, pdf_url, code_url, github_stars, github_forks, github_velocity, fetched_at
+            hf_upvotes, pdf_url, code_url, github_stars, github_forks, github_velocity, thumbnail_url, fetched_at
         ) VALUES (
             :id, :title, :abstract, :authors, :date, :source, :url, :score, :category, :tags,
-            :hf_upvotes, :pdf_url, :code_url, :github_stars, :github_forks, :github_velocity, :fetched_at
+            :hf_upvotes, :pdf_url, :code_url, :github_stars, :github_forks, :github_velocity, :thumbnail_url, :fetched_at
         )
         ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
@@ -244,7 +263,8 @@ def upsert_papers(papers: list[dict]):
             code_url = COALESCE(excluded.code_url, code_url),
             github_stars = MAX(excluded.github_stars, github_stars),
             github_forks = MAX(excluded.github_forks, github_forks),
-            github_velocity = excluded.github_velocity
+            github_velocity = excluded.github_velocity,
+            thumbnail_url = COALESCE(excluded.thumbnail_url, thumbnail_url)
         """
 
         cursor.executemany(get_placeholder(query), [
@@ -252,19 +272,20 @@ def upsert_papers(papers: list[dict]):
                 "id": p.get("id"),
                 "title": p.get("title"),
                 "abstract": p.get("abstract"),
-                "authors": json.dumps(p.get("authors", [])),
+                "authors": json.dumps(p.get("authors", [])) if isinstance(p.get("authors"), list) else p.get("authors"),
                 "date": p.get("date"),
                 "source": p.get("source"),
                 "url": p.get("url"),
                 "score": p.get("score", 0),
                 "category": p.get("category"),
-                "tags": json.dumps(p.get("tags", [])),
+                "tags": json.dumps(p.get("tags", [])) if isinstance(p.get("tags"), list) else p.get("tags"),
                 "hf_upvotes": p.get("hf_upvotes", 0),
                 "pdf_url": p.get("pdf_url"),
                 "code_url": p.get("code_url"),
                 "github_stars": p.get("github_stars", 0),
                 "github_forks": p.get("github_forks", 0),
                 "github_velocity": p.get("github_velocity", 0.0),
+                "thumbnail_url": p.get("thumbnail_url") or (f"https://cdn-thumbnails.huggingface.co/social-thumbnails/papers/{p.get('id')}.png" if p.get("id") else None),
                 "fetched_at": now
             }
             for p in chunk
@@ -289,59 +310,59 @@ def get_latest_paper_date(category: str) -> Optional[str]:
         return val
     return None
 
+def get_latest_hf_paper_date() -> Optional[str]:
+    """Get the latest paper date from HuggingFace daily source in database."""
+    conn = get_connection()
+    cursor = get_cursor(conn)
+    query = "SELECT MAX(date) FROM papers WHERE source = 'huggingface'"
+    cursor.execute(get_placeholder(query))
+    row = cursor.fetchone()
+    conn.close()
+    if row:
+        if IS_POSTGRES:
+            return row.get("max") or row.get("MAX(date)")
+        else:
+            return row[0]
+    return None
+
 def query_trending_papers(page: int = 1, limit: int = 50, category: Optional[str] = None) -> list[dict]:
-    """Retrieve trending papers matching category, with pagination and time-decay ranking."""
+    """Retrieve trending papers matching category, with pagination and daily freshness ranking."""
     conn = get_connection()
     cursor = get_cursor(conn)
 
+    offset = max(0, (page - 1) * limit)
     params: list[Any] = []
     sql = "SELECT * FROM papers"
     if category and category.strip():
         sql += " WHERE LOWER(category) = LOWER(?)"
         params.append(category.strip())
 
-    # Prioritize papers with community signal (HF upvotes) over raw arXiv crawl results.
-    # Within each tier, sort by score (which combines upvotes, GitHub stars, recency).
-    sql += " ORDER BY (CASE WHEN hf_upvotes > 0 THEN 1 ELSE 0 END) DESC, score DESC, date DESC LIMIT ? OFFSET ?"
+    # Prioritize fresh papers (date DESC) with community signal (HF upvotes) and overall score.
+    sql += " ORDER BY date DESC, (CASE WHEN hf_upvotes > 0 THEN 1 ELSE 0 END) DESC, hf_upvotes DESC, score DESC LIMIT ? OFFSET ?"
     params.extend([limit, offset])
     cursor.execute(get_placeholder(sql), params)
     rows = cursor.fetchall()
     conn.close()
 
-    import math
-    import time
-    from datetime import datetime
-
-    now = int(time.time())
     results = []
     for r in rows:
         d = dict(r)
         try:
-            d["authors"] = json.loads(d["authors"])
+            d["authors"] = json.loads(d["authors"]) if isinstance(d.get("authors"), str) else (d.get("authors") or [])
         except Exception:
             d["authors"] = []
         try:
-            d["tags"] = json.loads(d["tags"])
+            d["tags"] = json.loads(d["tags"]) if isinstance(d.get("tags"), str) else (d.get("tags") or [])
         except Exception:
             d["tags"] = []
 
-        try:
-            pub_dt = datetime.strptime(d["date"], "%Y-%m-%d")
-            pub_epoch = int(pub_dt.timestamp())
-        except Exception:
-            pub_epoch = d.get("fetched_at") or now
+        # Ensure thumbnail_url is populated with CDN URL
+        if not d.get("thumbnail_url") and d.get("id"):
+            d["thumbnail_url"] = f"https://cdn-thumbnails.huggingface.co/social-thumbnails/papers/{d['id']}.png"
 
-        age_hours = max(0.0, (now - pub_epoch) / 3600.0)
-        
-        raw_score = d.get("score") or 0
-        trending_score = raw_score / math.pow(age_hours + 2.0, 1.8)
-        d["score"] = int(trending_score)
         results.append(d)
 
-    results.sort(key=lambda x: x["score"], reverse=True)
-
-    offset = (page - 1) * limit
-    return results[offset:offset + limit]
+    return results
 
 def search_local_papers(query: str, limit: int = 50) -> list[dict]:
     """Search local database for papers matching query in title or abstract."""
@@ -373,9 +394,35 @@ def search_local_papers(query: str, limit: int = 50) -> list[dict]:
             d["tags"] = json.loads(d["tags"])
         except Exception:
             d["tags"] = []
-        results.append(d)
-        
-    return results
+def get_paper_by_id(paper_id: str) -> Optional[dict]:
+    """Retrieve a single paper by ID from the database."""
+    if not paper_id or not str(paper_id).strip():
+        return None
+    
+    clean_id = str(paper_id).strip()
+    alt_id = clean_id.replace("_", ".")
+    slash_id = clean_id.replace("_", "/")
+    
+    conn = get_connection()
+    cursor = get_cursor(conn)
+    sql = "SELECT * FROM papers WHERE id = ? OR id = ? OR id = ? OR id LIKE ? LIMIT 1"
+    like_id = f"%{clean_id}%"
+    cursor.execute(get_placeholder(sql), (clean_id, alt_id, slash_id, like_id))
+    row = cursor.fetchone()
+    conn.close()
+    
+    if row:
+        d = dict(row)
+        try:
+            d["authors"] = json.loads(d["authors"]) if isinstance(d.get("authors"), str) else (d.get("authors") or [])
+        except Exception:
+            d["authors"] = []
+        try:
+            d["tags"] = json.loads(d["tags"]) if isinstance(d.get("tags"), str) else (d.get("tags") or [])
+        except Exception:
+            d["tags"] = []
+        return d
+    return None
 
 def upsert_deep_dive_index(dive: dict):
     """Insert or update a deep dive metadata entry in the index."""

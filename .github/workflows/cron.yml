@@ -1,0 +1,52 @@
+# Scheduled paper crawls (replaces the AWS EventBridge rules).
+# Render's free tier sleeps when idle, so in-process schedulers can't be relied on;
+# this workflow wakes the backend and runs each job on a fixed schedule.
+#
+# Repo secrets: API_URL (e.g. https://saraswati-backend.onrender.com), ADMIN_TOKEN
+name: Scheduled jobs
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"   # refresh: HF daily + arXiv/GitHub trending, every 6h
+    - cron: "43 3 * * *"     # backfill: past 7 days of HF papers, daily
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Job to run
+        type: choice
+        options: [refresh, backfill]
+        default: refresh
+
+concurrency:
+  group: cron-${{ github.event.schedule || inputs.job }}
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      API_URL: ${{ secrets.API_URL }}
+      ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+      EVENT_NAME: ${{ github.event_name }}
+      SCHEDULE: ${{ github.event.schedule }}
+      INPUT_JOB: ${{ inputs.job }}
+    steps:
+      - name: Pick job
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then JOB="$INPUT_JOB"
+          elif [ "$SCHEDULE" = "43 3 * * *" ]; then JOB=backfill
+          else JOB=refresh
+          fi
+          echo "JOB=$JOB" >> "$GITHUB_ENV"
+          echo "Running job: $JOB"
+
+      - name: Wake backend (cold start can take ~60s)
+        run: curl -fsS --retry 8 --retry-delay 15 --retry-all-errors --max-time 90 "$API_URL/" -o /dev/null
+
+      - name: Run job
+        run: |
+          curl -fsS --max-time 1500 --retry 2 --retry-delay 30 --retry-all-errors \
+            -X POST -H "X-Admin-Token: $ADMIN_TOKEN" \
+            "$API_URL/api/admin/cron/$JOB"
+          echo
