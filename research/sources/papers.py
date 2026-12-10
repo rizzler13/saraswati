@@ -759,7 +759,7 @@ async def get_trending_papers(client: httpx.AsyncClient) -> list[Paper]:
         return cached
 
     from research.core.db import query_trending_papers
-    db_results = query_trending_papers(page=1, limit=200)
+    db_results = await asyncio.to_thread(query_trending_papers, page=1, limit=200)
 
     # Crawling is done by the scheduled refresh job (.github/workflows/cron.yml), never on
     # this read path: a full arXiv/GitHub crawl inside the web process stalls every request.

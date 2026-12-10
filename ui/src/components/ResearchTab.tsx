@@ -145,8 +145,10 @@ export function ResearchTab({ initialPaper, onPaperClick, onNavigateToProfile }:
           eventSource.close()
           fetchAvailable() // Refresh library
         } else if (payload.type === 'error') {
+          // The server already tried every provider; retrying here would only queue another run
+          receivedResult = true
           eventSource.close()
-          handleError(payload.message || 'Stream error')
+          fail(payload.message || 'Deep dive generation failed. Please try again.')
         }
       } catch (err) {
         console.error('Failed to parse SSE data:', err)
@@ -155,12 +157,8 @@ export function ResearchTab({ initialPaper, onPaperClick, onNavigateToProfile }:
 
     eventSource.onerror = () => {
       eventSource.close()
-      if (!receivedResult) {
-        handleError('Rate limit or connection timeout encountered while generating deep dive.')
-      }
-    }
-
-    function handleError(errMsg: string) {
+      if (receivedResult) return
+      // A dropped connection doesn't stop the server-side job; reconnecting reattaches to it
       if (retryCountRef.current < 2) {
         retryCountRef.current++
         setStreamStatus(`retrying_${retryCountRef.current}`)
@@ -168,10 +166,34 @@ export function ResearchTab({ initialPaper, onPaperClick, onNavigateToProfile }:
           startStreaming(paper, true)
         }, 1500)
       } else {
-        setError(errMsg)
-        setIsGenerating(false)
-        setStreamStatus('')
+        recoverOrFail()
       }
+    }
+
+    function fail(errMsg: string) {
+      setError(errMsg)
+      setIsGenerating(false)
+      setStreamStatus('')
+    }
+
+    // The job may have finished while we were disconnected
+    async function recoverOrFail() {
+      try {
+        const resp = await fetch(`${API_BASE_URL}/api/deep-dive/${encodeURIComponent(paper.id)}`)
+        if (resp.ok) {
+          const data = await resp.json()
+          if (data?.status === 'complete' && data.chapters?.length > 0) {
+            setDeepDiveData(data)
+            setIsGenerating(false)
+            setStreamStatus('')
+            fetchAvailable()
+            return
+          }
+        }
+      } catch {
+        /* fall through to the error below */
+      }
+      fail('Lost connection to the server while generating. The deep dive may still finish, so try again in a minute.')
     }
   }, [fetchAvailable, trackPaperView, saveDeepDiveRecord])
 
