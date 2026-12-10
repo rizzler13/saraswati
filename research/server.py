@@ -42,7 +42,7 @@ for key in [
         os.environ[key] = val
 
 from .core.config import ResearchConfig
-from .core.db import init_db
+from .core.db import init_db, DatabaseUnavailable
 from .core.llm import complete
 from .core.chunker import ChunkCache
 from .agents.orchestrator import handle_chat_query
@@ -240,22 +240,7 @@ async def shutdown():
 #  PAPERS
 # ===================================================================
 
-_last_trending_refresh: float = 0.0
 _trending_memory_cache: dict[str, tuple[float, list[dict]]] = {}
-
-async def _async_trigger_refresh():
-    global _last_trending_refresh
-    now = time.time()
-    # Throttle background crawler to run at most once every 10 minutes (600s)
-    if now - _last_trending_refresh < 600.0:
-        return
-    _last_trending_refresh = now
-    try:
-        client = await get_client()
-        await get_trending_papers(client)
-        _trending_memory_cache.clear()
-    except Exception as e:
-        logger.warning(f"Background paper refresh failed: {e}")
 
 
 @app.get("/api/papers/trending")
@@ -286,13 +271,17 @@ async def papers_trending(page: int = 1, limit: int = 50, category: Optional[str
                 # Fallback to general trending papers if specific category has no entries yet
                 results = query_trending_papers(page=page, limit=limit, category=None)
 
-        # Populate in-memory cache
-        _trending_memory_cache[cache_key] = (now, results)
+        # Populate in-memory cache (never cache an empty feed, so it recovers on the next request)
+        if results:
+            _trending_memory_cache[cache_key] = (now, results)
 
         return results
+    except DatabaseUnavailable as e:
+        logger.error(f"Trending papers failed, database unavailable: {e}")
+        raise HTTPException(status_code=503, detail="Paper database is temporarily unavailable. Please retry shortly.")
     except Exception as e:
         logger.error(f"Trending papers failed: {e}", exc_info=True)
-        return []
+        raise HTTPException(status_code=500, detail="Failed to load trending papers.")
 
 
 @app.post("/api/papers/sync")
@@ -690,13 +679,12 @@ async def deep_dive_stream(paper_id: str):
     # Fetch paper details from DB or arXiv API
     paper = None
     try:
-        from research.core.db import get_connection, get_cursor, get_placeholder
-        conn = get_connection()
-        cursor = get_cursor(conn)
-        query = "SELECT * FROM papers WHERE id = ?"
-        cursor.execute(get_placeholder(query), (paper_id,))
-        row = cursor.fetchone()
-        conn.close()
+        from research.core.db import db_conn, get_cursor, get_placeholder
+        with db_conn() as conn:
+            cursor = get_cursor(conn)
+            query = "SELECT * FROM papers WHERE id = ?"
+            cursor.execute(get_placeholder(query), (paper_id,))
+            row = cursor.fetchone()
         if row:
             paper = dict(row)
             try:
@@ -990,13 +978,12 @@ async def health():
     
     db_count = 0
     try:
-        from .core.db import get_connection
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT count(*) FROM papers")
-        row = cursor.fetchone()
+        from .core.db import db_conn
+        with db_conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT count(*) FROM papers")
+            row = cursor.fetchone()
         db_count = row[0] if row else 0
-        conn.close()
     except Exception as e:
         logger.warning(f"Health check failed to query database: {e}")
         db_count = -1

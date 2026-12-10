@@ -23,7 +23,7 @@ import os
 
 import httpx
 
-from research.core.db import upsert_papers, get_connection, get_latest_paper_date
+from research.core.db import upsert_papers, db_conn, get_latest_paper_date
 
 logger = logging.getLogger("saraswati.sources")
 
@@ -749,8 +749,6 @@ def _parse_arxiv_response(xml_text: str, default_category: str = "") -> list[Pap
     return papers
 
 
-_is_refreshing = False
-
 async def get_trending_papers(client: httpx.AsyncClient) -> list[Paper]:
     """
     Get trending papers by querying the SQLite database.
@@ -763,19 +761,10 @@ async def get_trending_papers(client: httpx.AsyncClient) -> list[Paper]:
     from research.core.db import query_trending_papers
     db_results = query_trending_papers(page=1, limit=200)
 
+    # Crawling is done by the scheduled refresh job (.github/workflows/cron.yml), never on
+    # this read path: a full arXiv/GitHub crawl inside the web process stalls every request.
     if not db_results:
-        logger.info("Database is empty on query. Starting background refresh...")
-        # Trigger async refresh in background to prevent HTTP lockup/timeout
-        _trigger_background_refresh(client)
-        
-        # Load local disk cache if present as instant fallback, otherwise return empty list
-        fallback = load_cached_papers()
-        if fallback:
-            return fallback
-        return []
-    else:
-        # DB has papers, trigger background refresh if needed
-        _trigger_background_refresh(client)
+        return load_cached_papers()
 
     # Convert SQLite dict rows back to Paper instances
     papers = []
@@ -803,48 +792,17 @@ async def get_trending_papers(client: httpx.AsyncClient) -> list[Paper]:
     _set_cached("trending_merged", papers)
     return papers
 
-_last_refresh_time = 0.0
-_REFRESH_COOLDOWN = 1800.0  # 30 minutes cooldown
-_background_tasks = set()
-
-def _trigger_background_refresh(client: httpx.AsyncClient):
-    global _is_refreshing
-    if _is_refreshing:
-        return
-
-    # Check cooldown
-    if time.time() - _last_refresh_time < _REFRESH_COOLDOWN:
-        return
-
-    _is_refreshing = True
-    task = asyncio.create_task(_background_refresh_task(client))
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
-
-async def _background_refresh_task(client: httpx.AsyncClient):
-    global _is_refreshing, _last_refresh_time
-    try:
-        logger.info("Starting background update of trending papers...")
-        await _refresh_papers_now(client)
-        _last_refresh_time = time.time()
-        logger.info("Background update of trending papers complete.")
-    except Exception as e:
-        logger.error(f"Background update of trending papers failed: {e}")
-    finally:
-        _is_refreshing = False
-
 async def _refresh_papers_now(client: httpx.AsyncClient) -> list[Paper]:
     # 1. Fetch HF daily papers
     hf_papers = await fetch_huggingface_daily(client)
 
     # Automatically backfill historical daily papers if database is empty/low on HF papers
     try:
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT count(*) FROM papers WHERE source = 'huggingface'")
-        row = cursor.fetchone()
+        with db_conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT count(*) FROM papers WHERE source = 'huggingface'")
+            row = cursor.fetchone()
         hf_count = row[0] if row else 0
-        conn.close()
 
         if hf_count < 50:
             logger.info(f"HuggingFace papers count in DB ({hf_count}) is low. Backfilling 7 days...")
@@ -899,10 +857,11 @@ async def _refresh_papers_now(client: httpx.AsyncClient) -> list[Paper]:
         # Query existing github stats from SQLite DB
         known_github_stats = {}
         try:
-            conn = get_connection()
-            cursor = conn.cursor()
-            cursor.execute("SELECT code_url, github_stars, github_forks, github_velocity FROM papers WHERE code_url IS NOT NULL")
-            for row in cursor.fetchall():
+            with db_conn() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT code_url, github_stars, github_forks, github_velocity FROM papers WHERE code_url IS NOT NULL")
+                rows = cursor.fetchall()
+            for row in rows:
                 c_url = row[0]
                 if not c_url:
                     continue
@@ -911,7 +870,6 @@ async def _refresh_papers_now(client: httpx.AsyncClient) -> list[Paper]:
                     "github_forks": row[2] or 0,
                     "github_velocity": row[3] or 0.0
                 }
-            conn.close()
         except Exception as e:
             logger.warning(f"Failed to query existing github stats: {e}")
 
