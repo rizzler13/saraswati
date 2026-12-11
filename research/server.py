@@ -42,7 +42,7 @@ for key in [
         os.environ[key] = val
 
 from .core.config import ResearchConfig
-from .core.db import init_db
+from .core.db import init_db, DatabaseUnavailable
 from .core.llm import complete
 from .core.chunker import ChunkCache
 from .agents.orchestrator import handle_chat_query
@@ -50,8 +50,8 @@ from .agents.specialized import AgentResult
 from .agents.deep_dive import (
     generate_deep_dive,
     DeepDiveCache,
-    DeepDiveResult,
 )
+from .agents.deep_dive_jobs import DeepDiveJobRegistry, HEARTBEAT
 from .sources.papers import (
     get_trending_papers,
     sync_hf_daily_papers,
@@ -240,22 +240,7 @@ async def shutdown():
 #  PAPERS
 # ===================================================================
 
-_last_trending_refresh: float = 0.0
 _trending_memory_cache: dict[str, tuple[float, list[dict]]] = {}
-
-async def _async_trigger_refresh():
-    global _last_trending_refresh
-    now = time.time()
-    # Throttle background crawler to run at most once every 10 minutes (600s)
-    if now - _last_trending_refresh < 600.0:
-        return
-    _last_trending_refresh = now
-    try:
-        client = await get_client()
-        await get_trending_papers(client)
-        _trending_memory_cache.clear()
-    except Exception as e:
-        logger.warning(f"Background paper refresh failed: {e}")
 
 
 @app.get("/api/papers/trending")
@@ -273,26 +258,30 @@ async def papers_trending(page: int = 1, limit: int = 50, category: Optional[str
     from .core.db import query_trending_papers
     from .sources.papers import sync_hf_daily_papers
     try:
-        results = query_trending_papers(page=page, limit=limit, category=category)
-        
+        results = await asyncio.to_thread(query_trending_papers, page=page, limit=limit, category=category)
+
         # Self-healing check: if database has no papers on page 1, sync today's HF papers immediately
         if not results and page == 1:
             if not category:
                 logger.info("Feed is empty in DB. Triggering instant HuggingFace daily sync...")
                 client = await get_client()
                 await sync_hf_daily_papers(client)
-                results = query_trending_papers(page=page, limit=limit, category=category)
+                results = await asyncio.to_thread(query_trending_papers, page=page, limit=limit, category=category)
             else:
                 # Fallback to general trending papers if specific category has no entries yet
-                results = query_trending_papers(page=page, limit=limit, category=None)
+                results = await asyncio.to_thread(query_trending_papers, page=page, limit=limit, category=None)
 
-        # Populate in-memory cache
-        _trending_memory_cache[cache_key] = (now, results)
+        # Populate in-memory cache (never cache an empty feed, so it recovers on the next request)
+        if results:
+            _trending_memory_cache[cache_key] = (now, results)
 
         return results
+    except DatabaseUnavailable as e:
+        logger.error(f"Trending papers failed, database unavailable: {e}")
+        raise HTTPException(status_code=503, detail="Paper database is temporarily unavailable. Please retry shortly.")
     except Exception as e:
         logger.error(f"Trending papers failed: {e}", exc_info=True)
-        return []
+        raise HTTPException(status_code=500, detail="Failed to load trending papers.")
 
 
 @app.post("/api/papers/sync")
@@ -316,7 +305,7 @@ async def papers_search(q: str = ""):
     logger.info(f"Performing search for query: '{q}'")
     # 1. Search local SQLite DB first (instant, works offline/without blocks)
     try:
-        local_results = search_local_papers(q.strip(), limit=30)
+        local_results = await asyncio.to_thread(search_local_papers, q.strip(), limit=30)
         logger.info(f"Local database returned {len(local_results)} search results for '{q}'")
     except Exception as e:
         logger.error(f"Local database search failed: {e}")
@@ -558,119 +547,102 @@ async def research_stream(req: ResearchRequest):
 #  DEEP DIVE
 # ===================================================================
 
-# Track in-progress deep dives to avoid duplicate generation
-_generating: dict[str, bool] = {}
+# One generation per paper; every stream/regenerate request attaches to the same job
+deep_dive_jobs = DeepDiveJobRegistry()
 
 
-async def run_deep_dive_generation_sync(
-    paper_id: str,
-    title: str,
-    abstract: str,
-    authors: list[str],
-    date: str,
-    tags: list[str],
-):
-    """Worker task that runs the actual LLM generation of a deep-dive and caches it."""
-    client = await get_client()
+async def _lookup_paper(paper_id: str) -> dict:
+    """Paper metadata for a deep dive: local DB first, then arXiv, then a bare stub."""
+    paper = None
     try:
-        _generating[paper_id] = True
-        logger.info(f"Generating deep dive for {paper_id} in background task...")
+        from research.core.db import db_conn, get_cursor, get_placeholder
+
+        def fetch_row():
+            with db_conn() as conn:
+                cursor = get_cursor(conn)
+                cursor.execute(get_placeholder("SELECT * FROM papers WHERE id = ?"), (paper_id,))
+                return cursor.fetchone()
+
+        row = await asyncio.to_thread(fetch_row)
+        if row:
+            paper = dict(row)
+            for field in ("authors", "tags"):
+                try:
+                    paper[field] = json.loads(paper[field])
+                except Exception:
+                    paper[field] = []
+    except Exception as e:
+        logger.warning(f"Error querying DB for paper {paper_id}: {e}")
+
+    if not paper:
+        try:
+            client = await get_client()
+            arxiv_results = await search_arxiv(client, paper_id)
+            if arxiv_results:
+                paper = arxiv_results[0].to_dict()
+        except Exception as e:
+            logger.warning(f"Error fetching from arXiv for {paper_id}: {e}")
+
+    return paper or {
+        "id": paper_id,
+        "title": f"Paper {paper_id}",
+        "abstract": "",
+        "authors": [],
+        "date": "",
+        "tags": [],
+    }
+
+
+def _start_deep_dive(paper_id: str, paper: dict):
+    """Attach to the running generation for paper_id, or start one."""
+    async def runner(progress_cb):
+        client = await get_client()
         result = await generate_deep_dive(
             paper_id=paper_id,
-            paper_title=title,
-            paper_abstract=abstract,
-            paper_authors=authors,
-            paper_date=date,
-            paper_tags=tags,
+            paper_title=paper.get("title", ""),
+            paper_abstract=paper.get("abstract", ""),
+            paper_authors=paper.get("authors", []),
+            paper_date=paper.get("date", ""),
+            paper_tags=paper.get("tags", []),
             config=config,
             client=client,
             cache=dd_cache,
             chunk_cache=chunk_cache,
+            progress_callback=progress_cb,
         )
-        logger.info(f"Successfully generated deep dive for {paper_id} in background task.")
-        return result
-    except Exception as e:
-        logger.error(f"Failed to generate deep dive for {paper_id} in background task: {e}")
-        # Remove placeholder from cache so the user doesn't get stuck with a stale placeholder
-        try:
-            dd_cache.delete(paper_id)
-            logger.info(f"Cleared placeholder for {paper_id} due to generation failure.")
-        except Exception as err:
-            logger.error(f"Failed to clear placeholder for {paper_id}: {err}")
-    finally:
-        _generating.pop(paper_id, None)
+        return result.to_dict()
+
+    job, started = deep_dive_jobs.get_or_start(paper_id, runner)
+    logger.info(f"Deep dive for {paper_id}: {'started new job' if started else 'attached to existing job'}")
+    return job
 
 
 @app.post("/api/deep-dive/generate")
-async def deep_dive_generate(req: DeepDiveRequest, background_tasks: BackgroundTasks):
-    """Generate a deep-dive article for a paper."""
+async def deep_dive_generate(req: DeepDiveRequest):
+    """Start (or attach to) a deep-dive generation; follow it via /api/deep-dive/stream."""
     paper_id = req.paper_id.strip()
     if not paper_id:
         raise HTTPException(status_code=400, detail="paper_id is required")
 
-    # If force, clear cache first
-    if req.force:
+    if req.force and not deep_dive_jobs.is_running(paper_id):
         logger.info(f"Force regeneration requested for {paper_id}. Clearing cache...")
+        deep_dive_jobs.forget(paper_id)
         try:
-            dd_cache.delete(paper_id)
-            logger.info(f"Cleared cache for {paper_id}")
+            await asyncio.to_thread(dd_cache.delete, paper_id)
         except Exception as e:
             logger.error(f"Failed to clear cache for {paper_id}: {e}")
-
-    # Check cache first
-    cached = dd_cache.get(paper_id)
-    if cached:
-        if cached.status == "generating":
-            age = time.time() - cached.generated_at
-            if age < 300:  # 5 minutes threshold for stale placeholders
-                return {
-                    "paper_id": paper_id,
-                    "title": req.title,
-                    "status": "generating",
-                    "message": "Deep dive is being generated. Please check back shortly.",
-                }
-            else:
-                logger.warning(f"Found stale generating placeholder for {paper_id} (age={age:.1f}s). Re-generating...")
-        else:
+    elif not req.force:
+        cached = await asyncio.to_thread(dd_cache.get, paper_id)
+        if cached and cached.status not in ("generating", "error"):
             return cached.to_dict()
 
-    # Check if already generating locally
-    if paper_id in _generating:
-        return {
-            "paper_id": paper_id,
-            "title": req.title,
-            "status": "generating",
-            "message": "Deep dive is being generated. Please check back shortly.",
-        }
-
-    # Put a placeholder in cache to mark as generating (shared across instances via object storage/disk)
-    placeholder = DeepDiveResult(
-        paper_id=paper_id,
-        title=req.title,
-        status="generating",
-        generated_at=time.time(),
-        abstract=req.abstract,
-        authors=req.authors,
-        date=req.date,
-        tags=req.tags,
-    )
-    dd_cache.put(placeholder)
-
-    # Launch generation as a background task on the event loop
-    logger.info(f"Scheduling generation for {paper_id} as a local background task on the asyncio event loop.")
-    task = asyncio.create_task(
-        run_deep_dive_generation_sync(
-            paper_id=paper_id,
-            title=req.title,
-            abstract=req.abstract,
-            authors=req.authors,
-            date=req.date,
-            tags=req.tags,
-        )
-    )
-    # Keep a strong reference so the task isn't garbage-collected mid-generation
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    _start_deep_dive(paper_id, {
+        "title": req.title,
+        "abstract": req.abstract,
+        "authors": req.authors,
+        "date": req.date,
+        "tags": req.tags,
+    })
     return {
         "paper_id": paper_id,
         "title": req.title,
@@ -681,114 +653,43 @@ async def deep_dive_generate(req: DeepDiveRequest, background_tasks: BackgroundT
 
 @app.get("/api/deep-dive/stream")
 async def deep_dive_stream(paper_id: str):
-    """Generate and stream deep-dive article progress via Server-Sent Events."""
+    """Stream deep-dive progress via Server-Sent Events.
+
+    Reconnecting never starts a second generation: the request attaches to the running
+    job, replays its progress so far, and receives a heartbeat comment every 15s.
+    """
     from fastapi.responses import StreamingResponse
     paper_id = paper_id.strip()
     if not paper_id:
         raise HTTPException(status_code=400, detail="paper_id is required")
 
-    # Fetch paper details from DB or arXiv API
-    paper = None
-    try:
-        from research.core.db import get_connection, get_cursor, get_placeholder
-        conn = get_connection()
-        cursor = get_cursor(conn)
-        query = "SELECT * FROM papers WHERE id = ?"
-        cursor.execute(get_placeholder(query), (paper_id,))
-        row = cursor.fetchone()
-        conn.close()
-        if row:
-            paper = dict(row)
-            try:
-                paper["authors"] = json.loads(paper["authors"])
-            except Exception:
-                paper["authors"] = []
-            try:
-                paper["tags"] = json.loads(paper["tags"])
-            except Exception:
-                paper["tags"] = []
-    except Exception as e:
-        logger.warning(f"Error querying DB for paper {paper_id}: {e}")
-
-    if not paper:
-        try:
-            client = await get_client()
-            from research.sources.papers import search_arxiv
-            arxiv_results = await search_arxiv(client, paper_id)
-            if arxiv_results:
-                paper = arxiv_results[0].to_dict()
-        except Exception as e:
-            logger.warning(f"Error fetching from arXiv for {paper_id}: {e}")
-
-    if not paper:
-        # Construct fallback paper dict with just the ID
-        paper = {
-            "id": paper_id,
-            "title": f"Paper {paper_id}",
-            "abstract": "",
-            "authors": [],
-            "date": "",
-            "tags": [],
-        }
+    job = deep_dive_jobs.get(paper_id)
+    if job is None:
+        job = _start_deep_dive(paper_id, await _lookup_paper(paper_id))
 
     async def event_generator():
-        queue = asyncio.Queue()
-
-        async def progress_cb(status: str, metadata: Optional[dict] = None):
-            payload = {"type": "progress", "status": status}
-            if metadata:
-                payload["metadata"] = metadata
-            await queue.put(payload)
-
-        async def run_gen():
-            client = await get_client()
-            try:
-                result = await generate_deep_dive(
-                    paper_id=paper_id,
-                    paper_title=paper.get("title", ""),
-                    paper_abstract=paper.get("abstract", ""),
-                    paper_authors=paper.get("authors", []),
-                    paper_date=paper.get("date", ""),
-                    paper_tags=paper.get("tags", []),
-                    config=config,
-                    client=client,
-                    cache=dd_cache,
-                    chunk_cache=chunk_cache,
-                    progress_callback=progress_cb,
-                )
-                await queue.put({"type": "result", "data": result.to_dict()})
-            except Exception as e:
-                logger.error(f"SSE Deep dive generation task failed for {paper_id}: {e}")
-                await queue.put({"type": "error", "message": str(e)})
-            finally:
-                await queue.put(None)
-
-        task = asyncio.create_task(run_gen())
-
-        try:
-            while True:
-                event = await queue.get()
-                if event is None:
-                    break
+        async for event in job.subscribe(heartbeat_s=15.0):
+            if event is HEARTBEAT:
+                yield ": keepalive\n\n"
+            else:
                 yield f"data: {json.dumps(event)}\n\n"
-        except asyncio.CancelledError:
-            logger.info(f"SSE connection for {paper_id} cancelled by client.")
-            raise
-        except Exception as e:
-            logger.error(f"Error in SSE generator for {paper_id}: {e}")
-            raise
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
+# Plain `def` routes run in FastAPI's threadpool, keeping these blocking DB/S3 reads off the event loop
 @app.get("/api/deep-dive/available")
-async def deep_dive_available():
+def deep_dive_available():
     """List all available pre-generated deep dives."""
     return dd_cache.list_available()
 
 
 @app.get("/api/deep-dive/{paper_id:path}")
-async def deep_dive_get(paper_id: str):
+def deep_dive_get(paper_id: str):
     """Get a cached deep-dive by paper ID."""
     cached = dd_cache.get(paper_id)
     if cached:
@@ -983,20 +884,19 @@ async def clear_local_cache(x_admin_token: Optional[str] = Header(None)):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/health")
-async def health():
+def health():
     """Health check."""
     groq_ok = bool(os.getenv("GROQ_API_KEY"))
     or_ok = bool(os.getenv("OPENROUTER_API_KEY"))
     
     db_count = 0
     try:
-        from .core.db import get_connection
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT count(*) FROM papers")
-        row = cursor.fetchone()
+        from .core.db import db_conn
+        with db_conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT count(*) FROM papers")
+            row = cursor.fetchone()
         db_count = row[0] if row else 0
-        conn.close()
     except Exception as e:
         logger.warning(f"Health check failed to query database: {e}")
         db_count = -1

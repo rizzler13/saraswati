@@ -7,6 +7,7 @@ Pipeline:
   3. Generate structured deep-dive with LLM
   4. Cache result
 """
+import asyncio
 import json
 import logging
 import time
@@ -44,6 +45,7 @@ class DeepDiveResult:
     generation_time_s: float = 0.0
     source_url: str = ""
     status: str = "complete"
+    error_message: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -292,10 +294,10 @@ async def _download_and_parse_pdf(
 
         pdf_bytes = resp.content
 
-        # Extract text
+        # PyMuPDF is CPU-bound; run it off the event loop so other requests keep flowing
         from ..parsing.pdf_parser import extract_text_from_pdf, extract_figures_from_pdf
-        full_text = extract_text_from_pdf(pdf_bytes, max_pages=25)
-        figures = extract_figures_from_pdf(pdf_bytes, max_figures=6, min_size=8000)
+        full_text = await asyncio.to_thread(extract_text_from_pdf, pdf_bytes, 25)
+        figures = await asyncio.to_thread(extract_figures_from_pdf, pdf_bytes, 6, 8000)
 
         return full_text, figures
 
@@ -540,6 +542,7 @@ async def generate_deep_dive(
             generation_time_s=round(generation_time, 1),
             source_url=f"https://arxiv.org/abs/{paper_id}",
             status="error",
+            error_message=str(e),
         )
         await _notify_progress(progress_callback, "error", {"error_message": str(e)})
 

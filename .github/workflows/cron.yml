@@ -44,9 +44,11 @@ jobs:
       - name: Wake backend (cold start can take ~60s)
         run: curl -fsS --retry 8 --retry-delay 15 --retry-all-errors --max-time 90 "$API_URL/" -o /dev/null
 
+      # No --retry here: the server keeps crawling after curl gives up, so a retry would
+      # start a second concurrent crawl on top of the first.
       - name: Run job
         run: |
-          curl -fsS --max-time 1500 --retry 2 --retry-delay 30 --retry-all-errors \
+          curl -fsS --max-time 1500 \
             -X POST -H "X-Admin-Token: $ADMIN_TOKEN" \
             "$API_URL/api/admin/cron/$JOB"
           echo
