@@ -4,6 +4,8 @@ Realtime Research Radar. Monitors scientific knowledge flow, crawls new research
 
 ---
 
+**It's live, try here** - https://saraswati-eight.vercel.app/
+
 ## Key Features & Latest Updates
 
 - **High-Scale Ingestion**: Crawls arXiv categories (`cs.AI`, `cs.LG`, `cs.CL`, `cs.CV`, `cs.MA`, etc.) and Hugging Face daily trending entries with automated rate-limiting queue controls.
@@ -32,8 +34,6 @@ Realtime Research Radar. Monitors scientific knowledge flow, crawls new research
 - **Deployment**: Vercel (frontend), Render (FastAPI backend in Docker), Supabase (Postgres + S3-compatible Storage), Firebase Auth, and GitHub Actions for scheduled crawls and encrypted daily backups. See `MIGRATION.md`.
 
 ---
-
-**It's live, try here** - https://saraswati-eight.vercel.app/
 
 
 
